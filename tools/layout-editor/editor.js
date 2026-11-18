@@ -26,6 +26,7 @@ const animSelect = document.getElementById('anim');
 const timeInput = document.getElementById('time');
 const playButton = document.getElementById('play');
 const valsBox = document.getElementById('vals');
+const statsBox = document.getElementById('stats');
 const msgBox = document.getElementById('msg');
 const statusBox = document.getElementById('status');
 
@@ -44,6 +45,15 @@ let drag = null;
 let renderer = null;
 let camera = null;
 let lastFrame = performance.now();
+
+const FIELD_IDS = [
+  ['dot', 'x', 'f-dot-x'],
+  ['dot', 'y', 'f-dot-y'],
+  ['card', 'x', 'f-card-x'],
+  ['card', 'y', 'f-card-y'],
+  ['body', 'x', 'f-body-x'],
+  ['body', 'y', 'f-body-y'],
+];
 
 const gl = glCanvas.getContext('webgl', {
   alpha: true,
@@ -187,6 +197,7 @@ function setState(s) {
   }
   animSelect.value = s.form + '|' + animName;
   updateReadout();
+  renderStats();
 }
 
 function seek(seconds) {
@@ -208,10 +219,64 @@ function updateReadout() {
   const entry = layout[current.key];
   const fmt = (v) => v.toFixed(1);
   valsBox.innerHTML =
-    `<div>圆点 <b>${fmt(entry.dot.x)}, ${fmt(entry.dot.y)}</b></div>` +
-    `<div>消息窗口 <b>${fmt(entry.card.x)}, ${fmt(entry.card.y)}</b></div>` +
-    `<div>人物偏移 <b>${fmt(entry.body.x)}, ${fmt(entry.body.y)}</b></div>` +
-    `<div>动画 ${animName} · ${animDuration.toFixed(2)}s</div>`;
+    `<div>动画 <b>${animName}</b> · ${animDuration.toFixed(2)}s</div>`;
+  for (const [group, axis, id] of FIELD_IDS) {
+    const input = document.getElementById(id);
+    if (!input || document.activeElement === input) continue;
+    input.value = fmt(entry[group][axis]);
+  }
+}
+
+function headStats(state) {
+  const name = manifest.animations[state.form][state.key];
+  const data = models[state.form];
+  const anim = data.findAnimation(name);
+  if (!anim) return null;
+  const probe = new spine.Skeleton(data);
+  const probeState = new spine.AnimationState(new spine.AnimationStateData(data));
+  probeState.setAnimation(0, name, true);
+  const edges = {
+    maxY: { lo: Infinity, hi: -Infinity, sum: 0, label: '上沿' },
+    minY: { lo: Infinity, hi: -Infinity, sum: 0, label: '下沿' },
+    minX: { lo: Infinity, hi: -Infinity, sum: 0, label: '左沿' },
+    maxX: { lo: Infinity, hi: -Infinity, sum: 0, label: '右沿' },
+  };
+  const steps = Math.max(12, Math.round(anim.duration * 30));
+  let frames = 0;
+  for (let i = 1; i <= steps; i++) {
+    probeState.update(anim.duration / steps);
+    probeState.apply(probe);
+    probe.updateWorldTransform();
+    const box = boundsOf(probe, /Head/);
+    if (!box) continue;
+    frames++;
+    for (const key of Object.keys(edges)) {
+      const value = box[key];
+      edges[key].lo = Math.min(edges[key].lo, value);
+      edges[key].hi = Math.max(edges[key].hi, value);
+      edges[key].sum += value;
+    }
+  }
+  if (!frames) return null;
+  for (const key of Object.keys(edges)) edges[key].avg = edges[key].sum / frames;
+  return { edges, frames };
+}
+
+function renderStats() {
+  const stats = headStats(current);
+  if (!stats) {
+    statsBox.innerHTML = '<div class="hint">没有头部包围盒数据</div>';
+    return;
+  }
+  const f = (v) => v.toFixed(1);
+  let html =
+    '<table class="stats"><tr><th>边</th><th>最小</th><th>最大</th><th>平均</th></tr>';
+  for (const key of ['maxY', 'minY', 'minX', 'maxX']) {
+    const e = stats.edges[key];
+    html += `<tr><td>${e.label}</td><td>${f(e.lo)}</td><td>${f(e.hi)}</td><td>${f(e.avg)}</td></tr>`;
+  }
+  html += `</table><div class="hint">采样 ${stats.frames} 帧（${current.label}）</div>`;
+  statsBox.innerHTML = html;
 }
 
 function drawOverlay(head, ears) {
@@ -418,6 +483,15 @@ function buildUi() {
     });
   }
   modeBox.querySelector('[data-mode="dot"]').classList.add('active');
+
+  for (const [group, axis, id] of FIELD_IDS) {
+    const input = document.getElementById(id);
+    input.addEventListener('input', () => {
+      const value = Number(input.value);
+      if (!Number.isFinite(value)) return;
+      layout[current.key][group][axis] = value;
+    });
+  }
 
   playButton.addEventListener('click', () => {
     playing = !playing;

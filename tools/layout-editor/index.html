@@ -32,6 +32,14 @@
       .row > * { flex: 1; }
       .vals { font-size: 11px; color: var(--muted); line-height: 1.6; font-variant-numeric: tabular-nums; }
       .vals b { color: var(--text); font-weight: 600; }
+      .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+      .fields label { display: flex; flex-direction: column; gap: 3px; font-size: 10px; color: var(--muted); }
+      .fields input { font-family: inherit; font-size: 11px; background: #1f232c; color: var(--text);
+        border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; width: 100%; }
+      table.stats { width: 100%; border-collapse: collapse; font-size: 10px; color: var(--muted);
+        font-variant-numeric: tabular-nums; }
+      table.stats th { text-align: left; font-weight: 600; color: var(--text); font-size: 10px; padding: 2px 0; }
+      table.stats td { padding: 1px 0; }
       #stage { position: relative; flex: 1; overflow: hidden; }
       canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
       #ov { pointer-events: auto; cursor: crosshair; }
@@ -64,6 +72,21 @@
             <button data-mode="body">人物</button>
             <button data-mode="none">不拖动</button>
           </div>
+        </div>
+        <div>
+          <div class="label">数值（可直接输入）</div>
+          <div class="fields" id="fields">
+            <label>圆点 X<input id="f-dot-x" type="number" step="0.1" /></label>
+            <label>圆点 Y<input id="f-dot-y" type="number" step="0.1" /></label>
+            <label>消息 X<input id="f-card-x" type="number" step="0.1" /></label>
+            <label>消息 Y<input id="f-card-y" type="number" step="0.1" /></label>
+            <label>人物 X<input id="f-body-x" type="number" step="0.1" /></label>
+            <label>人物 Y<input id="f-body-y" type="number" step="0.1" /></label>
+          </div>
+        </div>
+        <div>
+          <div class="label">头部框（当前状态整个动画）</div>
+          <div id="stats"></div>
         </div>
         <div class="vals" id="vals"></div>
         <div class="row">
