@@ -160,6 +160,36 @@ std::wstring configDirectory() {
   return dir;
 }
 
+std::map<std::string, LayoutState> loadLayoutFile() {
+  std::map<std::string, LayoutState> layout;
+  std::string text;
+  if (!readFileText(configDirectory() + L"\\layout.json", text)) {
+    if (!readFileText(moduleDirectory() + L"\\layout.json", text)) return layout;
+  }
+  mini::Json root;
+  if (!mini::parseJson(text, root)) return layout;
+  const mini::Json* states = root.find("states");
+  if (!states || states->type != mini::Json::Type::Object) return layout;
+  auto readPoint = [](const mini::Json* point, float& x, float& y) {
+    if (!point || point->type != mini::Json::Type::Object) return false;
+    const mini::Json* px = point->find("x");
+    const mini::Json* py = point->find("y");
+    if (!px || !py) return false;
+    x = static_cast<float>(px->asNumber(0));
+    y = static_cast<float>(py->asNumber(0));
+    return true;
+  };
+  for (const auto& entry : states->fields) {
+    if (entry.second.type != mini::Json::Type::Object) continue;
+    LayoutState state;
+    state.hasDot = readPoint(entry.second.find("dot"), state.dotX, state.dotY);
+    state.hasCard = readPoint(entry.second.find("card"), state.cardX, state.cardY);
+    readPoint(entry.second.find("body"), state.bodyX, state.bodyY);
+    layout[entry.first] = state;
+  }
+  return layout;
+}
+
 void loadConfig(Config& config) {
   std::string text;
   if (!readFileText(g_app.configPath, text)) return;
@@ -1179,6 +1209,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   }
   g_app.stateMachine.reset(g_app.config.form, g_app.config.baseState, g_app.config.battleState);
   g_app.player.setOnIdle([] { g_app.stateMachine.markIdle(); });
+  g_app.player.setLayout(loadLayoutFile());
   g_app.card.create(instance, g_app.window);
   applyViewportSize();
   g_app.player.play(g_app.stateMachine.idlePlan());

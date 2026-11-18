@@ -25,6 +25,17 @@ struct OperatorManifest {
   bool valid = false;
 };
 
+struct LayoutState {
+  bool hasDot = false;
+  bool hasCard = false;
+  float dotX = 0.0f;
+  float dotY = 0.0f;
+  float cardX = 0.0f;
+  float cardY = 0.0f;
+  float bodyX = 0.0f;
+  float bodyY = 0.0f;
+};
+
 bool loadOperatorManifest(const std::wstring& assetRoot, const std::string& id,
                           OperatorManifest& out);
 
@@ -53,6 +64,7 @@ class SpinePlayer {
   void dumpAnimation(const std::string& petKey);
   void setSlotFilter(std::string filter) { slotFilter_ = std::move(filter); }
   void setReverseOrder(bool reverse) { reverseOrder_ = reverse; }
+  void setLayout(std::map<std::string, LayoutState> layout) { layout_ = std::move(layout); }
 
  private:
   struct Anchor {
@@ -99,6 +111,8 @@ class SpinePlayer {
   Anchor anchorBase_;
   Anchor cameraAnchor_;
   Anchor targetAnchor_;
+  float anchorOffsetX_ = 0.0f;
+  float anchorOffsetY_ = 0.0f;
   int facing_ = 1;
   bool ready_ = false;
 
@@ -118,4 +132,5 @@ class SpinePlayer {
   std::vector<float> clipPolygon_;
   spine::SlotData* clipEndSlot_ = nullptr;
   std::vector<float> hitTriangles_;
+  std::map<std::string, LayoutState> layout_;
 };

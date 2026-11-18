@@ -78,8 +78,25 @@ native/             C++ 源码
 public/assets/      干员资源（Spine 模型、贴图、pet.json）
 public/vendor/      spine-arknights.js（参考运行时）与许可证
 tools/spine-preview 用官方运行时逐帧渲染，便于和原生版对比
+tools/layout-editor  布局编辑器：调每个状态的圆点/消息窗口/人物位置，导出 layout.json
 scripts/fetch-asset.mjs  下载新干员资源
 ```
+
+## 布局编辑器
+
+想微调某个状态下小圆点、消息窗口、人物的位置时，运行：
+
+```powershell
+tools\layout-editor\start.cmd
+```
+
+（等价于 `npx electron@38 tools/layout-editor/main.js`，需要 Node.js。）
+
+- 左侧选状态（基建站/坐/躺、战斗默认/技能一/二/三），可以预览任意动画、拖动时间轴
+- 画布上方是 X（红）/ Y（绿）两轴，原点就是角色原始位置中心；虚线框是当前帧的头部包围盒，黄色虚线是耳尖高度
+- 选择「圆点 / 消息窗口 / 人物」后直接拖动，数值实时显示，滚轮缩放视图
+- 点「导出 layout.json」会写到仓库根目录和 `%APPDATA%\ArknightsOperators4CodexPet\layout.json`
+- 宠物启动时读取这份文件并覆盖对应状态的圆点、卡片锚点和人物偏移；删掉文件即回到默认布局
 
 ## 调试
 

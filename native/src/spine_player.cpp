@@ -357,8 +357,17 @@ void SpinePlayer::play(const PetPlan& plan) {
   plan_ = filtered;
   stepIndex_ = 0;
   anchorBase_ = anchorFor(plan_.steps.back());
-  targetAnchor_.x = anchorBase_.x * static_cast<float>(facing_);
-  targetAnchor_.y = anchorBase_.y;
+  float bodyX = 0.0f;
+  float bodyY = 0.0f;
+  auto layoutEntry = layout_.find(plan_.steps.back().anim);
+  if (layoutEntry != layout_.end()) {
+    bodyX = layoutEntry->second.bodyX;
+    bodyY = layoutEntry->second.bodyY;
+  }
+  anchorOffsetX_ = bodyX;
+  anchorOffsetY_ = bodyY;
+  targetAnchor_.x = (anchorBase_.x + bodyX) * static_cast<float>(facing_);
+  targetAnchor_.y = anchorBase_.y + bodyY;
   playStep(0);
 }
 
@@ -683,7 +692,7 @@ void SpinePlayer::render(Renderer& renderer) {
 void SpinePlayer::setFacing(int facing) {
   if (facing == facing_) return;
   facing_ = facing < 0 ? -1 : 1;
-  targetAnchor_.x = anchorBase_.x * static_cast<float>(facing_);
+  targetAnchor_.x = (anchorBase_.x + anchorOffsetX_) * static_cast<float>(facing_);
 }
 
 bool SpinePlayer::hitTest(float clientX, float clientY) const {
@@ -728,6 +737,15 @@ bool SpinePlayer::dotScreenPosition(float& screenX, float& screenY) const {
   const Model& model = models_[form_ == Form::Base ? 0 : 1];
   std::string key;
   if (!plan_.steps.empty()) key = plan_.steps.back().anim;
+  auto override = layout_.find(key);
+  if (override != layout_.end() && override->second.hasDot) {
+    float worldX = override->second.dotX * static_cast<float>(facing_);
+    float worldY = override->second.dotY;
+    float cameraY = cameraAnchor_.y + zoom_ * viewportHeight_ * 0.5f - zoom_ * bottomMargin_;
+    screenX = viewportWidth_ * 0.5f + (worldX - cameraAnchor_.x) / zoom_;
+    screenY = viewportHeight_ * 0.5f - (worldY - cameraY) / zoom_;
+    return true;
+  }
   auto box = model.boxesTopRight.find(key);
   if (box == model.boxesTopRight.end()) {
     const char* fallback = form_ == Form::Base ? "standIdle" : "idle";
@@ -766,6 +784,15 @@ bool SpinePlayer::cardAnchor(float& centerX, float& lineY) const {
   const Model& model = models_[form_ == Form::Base ? 0 : 1];
   std::string key;
   if (!plan_.steps.empty()) key = plan_.steps.back().anim;
+  auto override = layout_.find(key);
+  if (override != layout_.end() && override->second.hasCard) {
+    float worldX = override->second.cardX * static_cast<float>(facing_);
+    float worldY = override->second.cardY;
+    float cameraY = cameraAnchor_.y + zoom_ * viewportHeight_ * 0.5f - zoom_ * bottomMargin_;
+    centerX = viewportWidth_ * 0.5f + (worldX - cameraAnchor_.x) / zoom_;
+    lineY = viewportHeight_ * 0.5f - (worldY - cameraY) / zoom_;
+    return true;
+  }
   auto line = model.idleLines.find(key);
   if (line == model.idleLines.end()) {
     const char* fallback = form_ == Form::Base ? "standIdle" : "idle";
