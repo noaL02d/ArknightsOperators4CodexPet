@@ -1,10 +1,14 @@
 # ArknightsOperators4CodexPet
 
-把明日方舟干员小人做成 Codex 桌面宠物。当前内置：**予愿安洁莉娜**。
+把《明日方舟》干员小人做成 Codex 桌面宠物。当前内置：**予愿安洁莉娜**。
 
-从 v1.0.0 开始使用 **MinGW C++ + Direct3D 11 + 官方 spine-cpp 3.8** 原生实现：
-单进程、60fps、约 65 MB 内存。重构前的 Electron 版本完整保留在
-[`v0.1.0`](https://github.com/noaL02d/ArknightsOperators4CodexPet/releases/tag/v0.1.0) 标签与 Release 中。
+原生 Windows 实现：**MinGW C++17 + Direct3D 11 + DirectComposition + 官方 spine-cpp 3.8**。
+单进程、60fps、约 70 MB 内存；不再依赖 Electron / Chromium。
+
+![七种状态](native/screenshots/states.png)
+
+> 历史版本：`v0.1.0` 是重构前的 Electron 实现（归档，pre-release）；`v1.0.0` 是原生首版；
+> `v1.1.0` 加入 Codex 会话消息窗口。当前 main 比 v1.1.0 多出布局编辑器与若干位置修正。
 
 ## 特性
 
@@ -12,10 +16,31 @@
 - 基建：站 / 坐 / 躺；战斗：默认 / 技能一 / 技能二 / 技能三，共 26 个动画
 - `ClippingAttachment` 裁剪：眨眼时眼球被眼皮裁掉，武器遮罩同样生效
 - DirectComposition 合成，逐像素透明，透明处点击穿透
-- 60fps（帧时间约 0.55 ms），窗口隐藏时完全停帧
+- 60fps，帧时间约 0.55–0.9 ms，窗口隐藏时完全停帧
+- Codex 会话小圆点 + 消息窗口：只列未读完成（绿）和运行中（蓝）
 - 托盘菜单、开机启动、单实例、配置持久化、Per-Monitor V2 DPI
-- 只在 `ChatGPT.exe` 运行时显示
-- Codex 会话小圆点 + 消息窗口：只列未读的已完成会话（绿）与运行中的会话（蓝），无消息自动关闭
+- 独立布局编辑器：逐状态调整圆点 / 消息窗口 / 人物位置，带坐标轴与头部框
+
+## 快速开始
+
+**用发布包（推荐）**
+
+1. 在 [Releases](https://github.com/noaL02d/ArknightsOperators4CodexPet/releases) 下载
+   `ArknightsPet-1.1.0-win64.zip`（或更新版本）。
+2. 解压到任意目录，保持 `assets` 与 `ArknightsPet.exe` 同级，双击运行。
+3. 托盘图标右键 → 勾选「随 Windows 启动」。
+
+**从源码构建**
+
+需要 MinGW-w64（g++ 支持 C++17）和 windres：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1
+native\start.cmd
+```
+
+产物：`native/build/ArknightsPet.exe`（约 4.9 MB）+ `native/build/assets`。
+加 `-Console` 会保留控制台日志（`--snapshot` / `--selftest` / `--dump` 需要它才有输出）。
 
 ## 操作
 
@@ -26,65 +51,17 @@
 | 左键单击 | 交互动画 | 攻击 / 技能循环 |
 | 左键双击 | 播放单击动画并打开 Codex | 同左 |
 | 左键拖动 | 走路并移动窗口 | 技能二 / 三可移动；默认 / 技能一无移动 |
-| 拖拽中滚轮 | 缩放，鼠标下的角色位置保持不动 | 同左 |
+| 拖拽中滚轮 | 缩放，鼠标下的角色位置保持不变 | 同左 |
 | 拖拽中按中键 | 大小恢复 56% | 同左 |
-| 右键 | 打开菜单（形态、状态、大小、置顶、开机启动、退出） | 同左 |
 | 点击小圆点 | 打开 / 关闭消息窗口 | 同左 |
+| 右键 | 打开菜单（形态、状态、大小、置顶、开机启动、退出） | 同左 |
 
-小圆点固定在角色头部右上（角色反向时对称），颜色优先级：蓝（运行中）> 绿（未读完成）> 灰（无消息）。
-消息窗口按时间倒序排列（运行中取开始时间、已完成取完成时间），已读状态读取 Codex 自己的
-`thread_read_receipts`，点击某一行会跳转到对应会话。
-
-## 运行
-
-```powershell
-native\start.cmd
-```
-
-或直接运行 `native\build\ArknightsPet.exe`。便携版见 Release 中的
-`ArknightsPet-1.0.0-win64.zip`：解压后 `assets` 目录与 exe 同级即可运行。
-
-## 构建
-
-需要 MinGW-w64（g++ 支持 C++17）和 windres。
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1
-```
-
-产物：`native/build/ArknightsPet.exe`（约 1.5 MB）以及 `native/build/assets`。
-加 `-Console` 会保留控制台日志，便于调试。
-
-## 性能
-
-测试环境：2560×1600 @150%，60fps。
-
-| | Electron v0.1.0 | 原生 v1.0.0（320×315） | 原生 v1.0.0（628×619） |
-|---|---:|---:|---:|
-| 进程数 | 6 | 1 | 1 |
-| 私有内存 | 395 MB | 65 MB | 65 MB |
-| CPU（单核占比） | 45% | 3.5% | 4.9% |
-| 帧时间 | 16 ms | 0.55 ms | 0.80 ms |
-
-## 项目结构
-
-```
-native/             C++ 源码
-  src/main.cpp        窗口、输入、菜单、托盘、帧循环
-  src/spine_player.*  Spine 加载、状态机播放、裁剪渲染
-  src/renderer.*      D3D11 + DirectComposition
-  src/pet_state.h     形态 / 状态机（与旧版逐条对齐）
-  build.ps1           构建脚本
-public/assets/      干员资源（Spine 模型、贴图、pet.json）
-public/vendor/      spine-arknights.js（参考运行时）与许可证
-tools/spine-preview 用官方运行时逐帧渲染，便于和原生版对比
-tools/layout-editor  布局编辑器：调每个状态的圆点/消息窗口/人物位置，导出 layout.json
-scripts/fetch-asset.mjs  下载新干员资源
-```
+小圆点固定在角色头部右上（反向时对称），颜色优先级：蓝（运行中）> 绿（未读完成）> 灰（无消息）。
+消息窗口水平对齐该状态的头部中心线、垂直贴着耳尖线上方，跟随角色移动。
 
 ## 布局编辑器
 
-想微调某个状态下小圆点、消息窗口、人物的位置时，运行：
+想微调某个状态下小圆点、消息窗口、人物的位置：
 
 ```powershell
 tools\layout-editor\start.cmd
@@ -92,35 +69,89 @@ tools\layout-editor\start.cmd
 
 （等价于 `npx electron@38 tools/layout-editor/main.js`，需要 Node.js。）
 
-- 左侧选状态（基建站/坐/躺、战斗默认/技能一/二/三），可以预览任意动画、拖动时间轴
-- 画布上方是 X（红）/ Y（绿）两轴，原点就是角色原始位置中心；虚线框是当前帧的头部包围盒，黄色虚线是耳尖高度
-- 选择「圆点 / 消息窗口 / 人物」后直接拖动，数值实时显示，滚轮缩放视图
-- 点「导出 layout.json」会写到仓库根目录和 `%APPDATA%\ArknightsOperators4CodexPet\layout.json`
-- 宠物启动时读取这份文件并覆盖对应状态的圆点、卡片锚点和人物偏移；删掉文件即回到默认布局
+- 左侧选状态，可预览任意动画、拖动时间轴；滚轮缩放画布
+- 原点 = 角色原始位置中心，红色 X 轴 / 绿色 Y 轴，50 单位网格
+- 每帧画出**头部包围盒**（青色虚线）与**耳尖水平线**（黄色虚线）
+- 「拖动对象」里选 圆点 / 消息窗口 / 人物 直接拖；也可以在右侧直接输入数值
+- 「头部框（当前状态整个动画）」给出上/下/左/右四条边的最小、最大、平均值
+- 「导出 layout.json」写入仓库根目录和 `%APPDATA%\ArknightsOperators4CodexPet\layout.json`
 
-## 调试
+宠物启动时读取这份文件，按状态覆盖 `dot`（圆点世界坐标）、`card`（消息窗口底边中点）、
+`body`（人物整体偏移）；删除文件即回到默认布局。角色反向时 x 自动镜像。
+
+## 文件结构
+
+```
+native/                 原生程序（MinGW 构建）
+  src/main.cpp            窗口、输入、菜单、托盘、帧循环、layout 读取
+  src/spine_player.*      Spine 加载、状态机播放、相机、裁剪、命中测试
+  src/pet_state.h         形态 / 状态机（与 v0.1.0 逐条对齐）
+  src/renderer.*          D3D11 + DirectComposition 交换链、批处理
+  src/session.*           Codex 会话监视（tail rollout + SQLite 回执）
+  src/card_window.*       消息窗口（GDI 逐像素 alpha 分层窗口）
+  src/json.h / image.*    极简 JSON、PNG 读写（stb）
+  vendor/spine-cpp/       官方 Spine 3.8 运行时（142 个源文件）
+  vendor/sqlite/          SQLite amalgamation（只读查回执）
+  vendor/stb_*.h          stb_image / stb_image_write
+  build.ps1               构建脚本（g++ + windres）
+public/
+  assets/operators/<id>/  干员资源（pet.json + Spine 模型 + 头像）
+  vendor/                 spine-arknights.js（参考运行时）与许可证
+tools/
+  layout-editor/          布局编辑器（Electron + 官方运行时）
+  spine-preview/          逐帧渲染对比工具（Electron + 官方运行时）
+scripts/fetch-asset.mjs   从 PRTS 下载/更新干员资源
+```
+
+## 开发与验证
 
 ```powershell
+# 构建（-Console 保留日志）
+powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1
+
 # 离屏渲染单帧
 native\build\ArknightsPet.exe --snapshot out.png --form battle --battle skill3 --scale 1.6 --frames 78
 
-# 打印所有状态转移对应的动画序列
+# 打印全部状态转移对应的动画序列
 native\build\ArknightsPet.exe --selftest
 
-# 打印某个动画的槽位 / 附件 / 包围盒变化
+# 打印某动画的槽位 / 附件 / 包围盒变化
 native\build\ArknightsPet.exe --dump standIdle
-
-# 用官方 JS 运行时渲染同一帧做对比
-npx electron tools/spine-preview/main.js Relax 2.6 out.png base 1.6
 ```
 
-## 资源与新增干员
+详细的开发约定、坐标系统和常见坑见 [CONTRIBUTING.md](CONTRIBUTING.md)；
+给 AI/agent 的快速索引见 [AGENTS.md](AGENTS.md)。
+
+## 性能
+
+测试环境：2560×1600 @150%，60fps。
+
+| | Electron v0.1.0 | 原生（320×315） | 原生（628×619） |
+|---|---:|---:|---:|
+| 进程数 | 6 | 1 | 1 |
+| 私有内存 | 395 MB | ~65 MB | ~65 MB |
+| CPU（单核占比） | 45% | ~3.5% | ~4.9% |
+| 帧时间 | 16 ms | 0.55 ms | 0.80 ms |
+
+带消息窗口 / 会话轮询时实测约 5.5–11% 单核（轮询有尖峰），内存约 70 MB。
+
+## 新增干员
 
 ```powershell
 node scripts/fetch-asset.mjs --id char_1015_aglna2
+powershell -File native/build.ps1   # 重新复制 assets
 ```
 
-资源来自 PRTS 的公开资产存储，映射在 `public/assets/operators/<id>/pet.json`。
+资源来自 PRTS 的公开资产存储，映射写在 `public/assets/operators/<id>/pet.json`
+（模型文件、动画名映射、参考尺寸、`rootBone` 等）。新增干员还需要在
+`native/src/main.cpp` 里把 `DEFAULT_OPERATOR`/加载的 id 改成新的（目前只内置一位）。
+
+## 已知约束
+
+- 仅支持 Windows（Win32 / D3D11 / DirectComposition / 托盘）。
+- 模型必须与 spine-cpp 3.8 兼容（方舟资产为 3.8.99）。
+- 未实现 Spine 两色染色（tint black），与官方的 `spine-arknights.js` 保持一致。
+- 消息窗口只扫描最近 3 天、最近 12 个会话。
 
 ## 声明
 
