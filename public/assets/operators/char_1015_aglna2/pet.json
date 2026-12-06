@@ -53,6 +53,9 @@
       "skill3Begin": "Skill_3_Begin"
     }
   },
+  "transitions": {
+    "base/sitIdle>base/interact": { "x": -23, "y": -168 }
+  },
   "rootBone": "F_All",
   "rootClamp": 80,
   "referenceHeight": 640,

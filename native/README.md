@@ -11,7 +11,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1 -Console   # 保留日志
 ```
 
-产物：`build/ArknightsPet.exe`（约 4.9 MB）与 `build/assets`。
+两种构建都生成 `build/ArknightsPet.exe` 与 `build/assets`。
+普通构建同时生成 `../release/ArknightsPet-win64.zip`，`-Version` 可在包名中加入版本号。
+加 `-WithEditor` 会额外生成独立的布局编辑器 ZIP，首次打包需要下载 Electron 运行时。
+`-Console` 用于调试，跳过 ZIP 打包。
 构建脚本会按源文件/头文件时间戳增量编译，切换 `-Console` 会重建全部对象。
 
 ## 源码
@@ -24,6 +27,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1 -Console   
 | `src/renderer.*` | D3D11 设备、批处理、交换链 + DirectComposition、PNG 导出 |
 | `src/session.*` | `~/.codex/sessions` 增量 tail、`state_5.sqlite` 未读回执 |
 | `src/card_window.*` | 消息窗口（GDI → DIB → UpdateLayeredWindow） |
+| `src/codex_ui.*` | 计划询问的 UI Automation 定位与提交桥接 |
 | `src/json.h` / `src/image.*` | 极简 JSON parser、PNG 读写（stb） |
 | `vendor/spine-cpp/` | 官方 Spine 3.8 运行时 |
 | `vendor/sqlite/` | SQLite amalgamation（只读） |
@@ -52,7 +56,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1 -Console   
 ```powershell
 build\ArknightsPet.exe --snapshot out.png --form battle --battle skill3 --scale 1.6 --frames 78
 build\ArknightsPet.exe --selftest
+build\ArknightsPet.exe --selftest-questions
+build\ArknightsPet.exe --dump-codex-ui
 build\ArknightsPet.exe --dump standIdle
 ```
 
 `--snapshot` 走离屏渲染路径（不建窗口），`--selftest` 只跑状态机，`--dump` 输出槽位/附件/包围盒变化。
+`--selftest-questions` 验证计划询问解析，`--dump-codex-ui` 输出当前 Codex 询问面板附近的无障碍元素。

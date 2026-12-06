@@ -25,6 +25,7 @@ native\build\ArknightsPet.exe --selftest
 - `native/src/renderer.{h,cpp}`：D3D11 设备、批处理、DirectComposition 交换链、PNG 导出
 - `native/src/session.{h,cpp}`：`~/.codex/sessions` 增量 tail + `state_5.sqlite` 回执
 - `native/src/card_window.{h,cpp}`：消息窗口（GDI 画到 DIB + UpdateLayeredWindow）
+- `native/src/codex_ui.{h,cpp}`：计划询问的 Windows UI Automation 提交桥
 - `tools/layout-editor/`：Electron 布局编辑器（官方 JS 运行时），导出 `layout.json`
 - `tools/spine-preview/`：逐帧渲染对比工具
 
@@ -36,6 +37,7 @@ native\build\ArknightsPet.exe --selftest
 4. 相机：`zoom = refH*1.08/H`，`camY = anchorY + zoom*H/2 - zoom*8*dpi`。
 5. 60fps 靠 QPC 节拍，不要阻塞帧循环；隐藏时停帧。
 6. 动画面向：`skeleton.scaleX = facing`，定位点 x 也要乘 `facing`。
+7. 询问卡片固定 320×440 DIP，长选项只滚动不撑高；提交桥不得写回 rollout / SQLite。
 
 ## 验证习惯
 

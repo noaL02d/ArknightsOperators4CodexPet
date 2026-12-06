@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { pathToFileURL } = require('node:url');
 const { ipcRenderer } = require('electron');
 
 const root = path.resolve(__dirname, '../..');
@@ -29,6 +30,16 @@ const valsBox = document.getElementById('vals');
 const statsBox = document.getElementById('stats');
 const msgBox = document.getElementById('msg');
 const statusBox = document.getElementById('status');
+const transitionFrom = document.getElementById('transition-from');
+const transitionTo = document.getElementById('transition-to');
+const transitionHint = document.getElementById('transition-hint');
+const stopTransitionButton = document.getElementById('stop-transition');
+const transitionFields = {
+  mix: document.getElementById('transition-mix'),
+  x: document.getElementById('transition-x'),
+  y: document.getElementById('transition-y'),
+};
+const DEFAULT_TRANSITION = { mix: 0.12, x: 0, y: 0 };
 
 let dpr = window.devicePixelRatio || 1;
 let viewScale = 1;
@@ -36,6 +47,10 @@ let mode = 'dot';
 let playing = true;
 let current = STATES[0];
 let layout = {};
+let savedStates = {};
+let transitions = {};
+let saveRevision = 0;
+let preview = null;
 let models = {};
 let skeleton = null;
 let animState = null;
@@ -90,7 +105,7 @@ async function loadModel(form) {
   const pages = pageNames(atlasText);
   const images = [];
   for (const page of pages) {
-    images.push(await loadImage('file://' + path.join(dir, page).replace(/\\/g, '/')));
+    images.push(await loadImage(pathToFileURL(path.join(dir, page)).href));
   }
   let index = 0;
   const atlas = new spine.TextureAtlas(atlasText, () => {
@@ -181,6 +196,7 @@ function screenToWorld(x, y) {
 }
 
 function setState(s) {
+  stopTransitionPreview();
   current = s;
   const data = models[s.form];
   skeleton = new spine.Skeleton(data);
@@ -196,6 +212,8 @@ function setState(s) {
     button.classList.toggle('active', button.dataset.key === s.key);
   }
   animSelect.value = s.form + '|' + animName;
+  transitionFrom.value = s.form + '/' + s.key;
+  updateTransitionFields();
   updateReadout();
   renderStats();
 }
@@ -215,11 +233,101 @@ function applyBody() {
   skeleton.y = body.y;
 }
 
+function transitionKey() {
+  return transitionFrom.value + '>' + transitionTo.value;
+}
+
+function transitionSettings(key) {
+  return { ...DEFAULT_TRANSITION, ...manifest.transitions?.[key], ...transitions[key] };
+}
+
+function updateTransitionFields() {
+  const settings = transitionSettings(transitionKey());
+  for (const [key, input] of Object.entries(transitionFields)) input.value = settings[key];
+  transitionHint.textContent = transitionFrom.value.split('/')[0] === transitionTo.value.split('/')[0]
+    ? '时长控制姿势混合和偏移渐变。'
+    : '跨形态直接切换模型，时长控制偏移渐变。';
+}
+
+function stopTransitionPreview() {
+  if (!preview) return;
+  preview = null;
+  playButton.disabled = false;
+  timeInput.disabled = false;
+  stopTransitionButton.hidden = true;
+}
+
+function transitionClip(id) {
+  const [form, key] = id.split('/');
+  const data = models[form];
+  const name = manifest.animations[form][key];
+  const loop = STATES.some((state) => state.key === key && state.form === form)
+    || ['move', 'skill2TakeoffLoop', 'skill3Move'].includes(key);
+  return { form, data, name, loop, duration: data.findAnimation(name).duration };
+}
+
+function beginTransitionPreview() {
+  const from = transitionClip(transitionFrom.value);
+  const to = transitionClip(transitionTo.value);
+  const key = transitionKey();
+  const settings = transitionSettings(key);
+  const sourceId = current.form + '/' + current.key;
+  const sourceOffset = transitionFrom.value === sourceId
+    ? DEFAULT_TRANSITION : transitionSettings(sourceId + '>' + transitionFrom.value);
+  const lead = 0.45;
+  const state = new spine.AnimationState(new spine.AnimationStateData(from.data));
+  state.setAnimation(0, from.name, from.loop);
+  state.update(from.loop ? 0 : Math.max(0, from.duration - lead));
+  preview = {
+    key, from, to, settings, sourceOffset, lead, state,
+    skeleton: new spine.Skeleton(from.data), elapsed: 0, switched: false,
+  };
+  drag = null;
+  playButton.disabled = true;
+  timeInput.disabled = true;
+  stopTransitionButton.hidden = false;
+}
+
+function updateTransitionPreview(dt) {
+  const p = preview;
+  const duration = Math.max(p.to.duration, p.settings.mix);
+  const next = Math.min(p.lead + duration, p.elapsed + dt);
+  if (!p.switched && next >= p.lead) {
+    p.state.update(p.lead - p.elapsed);
+    p.state.apply(p.skeleton);
+    if (p.from.form !== p.to.form) {
+      p.skeleton = new spine.Skeleton(p.to.data);
+      p.state = new spine.AnimationState(new spine.AnimationStateData(p.to.data));
+    }
+    p.state.setAnimation(0, p.to.name, p.to.loop).mixDuration = p.settings.mix;
+    p.elapsed = p.lead;
+    p.switched = true;
+  }
+  p.state.update(next - p.elapsed);
+  p.state.apply(p.skeleton);
+  p.elapsed = next;
+
+  const progress = p.switched
+    ? (p.settings.mix > 0 ? Math.min(1, (p.elapsed - p.lead) / p.settings.mix) : 1)
+    : 0;
+  const { x, y } = transitionSettings(p.key);
+  const body = layout[current.key].body;
+  const rootBone = p.skeleton.findBone(manifest.rootBone || 'F_All');
+  const clamp = manifest.rootClamp ?? 80;
+  if (rootBone) {
+    rootBone.x = Math.max(rootBone.data.x - clamp, Math.min(rootBone.data.x + clamp, rootBone.x));
+    rootBone.y = Math.max(rootBone.data.y - clamp, Math.min(rootBone.data.y + clamp, rootBone.y));
+  }
+  p.skeleton.x = body.x + p.sourceOffset.x * (1 - progress) + x * progress;
+  p.skeleton.y = body.y + p.sourceOffset.y * (1 - progress) + y * progress;
+}
+
 function updateReadout() {
   const entry = layout[current.key];
   const fmt = (v) => v.toFixed(1);
-  valsBox.innerHTML =
-    `<div>动画 <b>${animName}</b> · ${animDuration.toFixed(2)}s</div>`;
+  valsBox.textContent = preview
+    ? `${preview.from.name} → ${preview.to.name}`
+    : `动画 ${animName} · ${animDuration.toFixed(2)}s`;
   for (const [group, axis, id] of FIELD_IDS) {
     const input = document.getElementById(id);
     if (!input || document.activeElement === input) continue;
@@ -352,6 +460,7 @@ function drawOverlay(head, ears) {
     ctx2d.setLineDash([]);
   }
 
+  if (preview) return;
   const entry = layout[current.key];
   const dot = worldToScreen(entry.dot.x, entry.dot.y);
   ctx2d.fillStyle = 'rgba(90,168,255,0.95)';
@@ -364,7 +473,7 @@ function drawOverlay(head, ears) {
 
   const card = worldToScreen(entry.card.x, entry.card.y);
   const cw = 320;
-  const ch = 96;
+  const ch = 440;
   ctx2d.fillStyle = 'rgba(20,23,30,0.55)';
   ctx2d.strokeStyle = 'rgba(127,215,255,0.8)';
   ctx2d.lineWidth = 1.2;
@@ -383,13 +492,16 @@ function drawOverlay(head, ears) {
 function frame(now) {
   const dt = Math.min(0.05, (now - lastFrame) / 1000);
   lastFrame = now;
-  if (playing && animState) {
+  if (preview) {
+    updateTransitionPreview(dt);
+  } else if (playing && animState) {
     animState.update(dt);
     animState.apply(skeleton);
     timeInput.value = String(Math.round((Number(timeInput.value) + dt * 1000) % (animDuration * 1000)));
   }
-  applyBody();
-  skeleton.updateWorldTransform();
+  if (!preview) applyBody();
+  const displayed = preview ? preview.skeleton : skeleton;
+  displayed.updateWorldTransform();
 
   camera.position.x = 0;
   camera.position.y = CAM_Y;
@@ -398,11 +510,11 @@ function frame(now) {
   gl.clearColor(0.06, 0.07, 0.09, 1);
   gl.clear(gl.COLOR_BUFFER_BIT);
   renderer.begin();
-  renderer.drawSkeleton(skeleton, true);
+  renderer.drawSkeleton(displayed, true);
   renderer.end();
 
   updateReadout();
-  drawOverlay(boundsOf(skeleton, /Head/), boundsOf(skeleton, /Ear/));
+  drawOverlay(boundsOf(displayed, /Head/), boundsOf(displayed, /Ear/));
   requestAnimationFrame(frame);
 }
 
@@ -421,34 +533,57 @@ function hitWorld(mouse) {
   const dot = worldToScreen(entry.dot.x, entry.dot.y);
   const card = worldToScreen(entry.card.x, entry.card.y);
   if (Math.hypot(mouse.x - dot.x, mouse.y - dot.y) < 14) return 'dot';
-  if (Math.abs(mouse.x - card.x) < 160 && mouse.y > card.y - 96 && mouse.y < card.y + 10) {
+  if (Math.abs(mouse.x - card.x) < 160 && mouse.y > card.y - 440 && mouse.y < card.y + 10) {
     return 'card';
   }
   return 'body';
 }
 
 function onPointerDown(event) {
-  if (event.button !== 0) return;
+  if (event.button !== 0 || preview) return;
   const rect = ovCanvas.getBoundingClientRect();
   const mouse = { x: event.clientX - rect.left, y: event.clientY - rect.top };
   const target = mode === 'none' ? hitWorld(mouse) : mode;
   const world = screenToWorld(mouse.x, mouse.y);
   const entry = layout[current.key];
-  drag = { target, start: world, origin: { ...entry[target] } };
+  drag = { target, key: current.key, start: world, origin: { ...entry[target] } };
 }
 
 function onPointerMove(event) {
   if (!drag) return;
   const rect = ovCanvas.getBoundingClientRect();
   const world = screenToWorld(event.clientX - rect.left, event.clientY - rect.top);
-  const entry = layout[current.key];
+  const entry = layout[drag.key];
   const target = drag.target;
   entry[target].x = Math.round((drag.origin.x + world.x - drag.start.x) * 10) / 10;
   entry[target].y = Math.round((drag.origin.y + world.y - drag.start.y) * 10) / 10;
 }
 
 function onPointerUp() {
+  if (!drag) return;
+  const { key, target, origin } = drag;
   drag = null;
+  const point = layout[key][target];
+  if (point.x !== origin.x || point.y !== origin.y) saveStateGroup(key, target);
+}
+
+function saveStateGroup(key, group) {
+  const { x, y } = layout[key][group];
+  savedStates[key] = { ...savedStates[key], [group]: { x, y } };
+  saveLayout();
+}
+
+async function saveLayout(exportCopy = false) {
+  const revision = ++saveRevision;
+  const payload = { version: 1, operatorId: manifest.id, states: savedStates, transitions };
+  try {
+    const target = await ipcRenderer.invoke('save-layout', JSON.stringify(payload, null, 2), exportCopy);
+    if (revision === saveRevision) {
+      msgBox.textContent = exportCopy ? '已导出：' + target : '已自动保存';
+    }
+  } catch (error) {
+    if (revision === saveRevision) msgBox.textContent = '保存失败：' + error.message;
+  }
 }
 
 function buildUi() {
@@ -465,11 +600,45 @@ function buildUi() {
       option.value = form + '|' + name;
       option.textContent = `${form === 'base' ? '基建' : '战斗'} · ${name}`;
       animSelect.appendChild(option);
+      const transitionOption = document.createElement('option');
+      transitionOption.value = form + '/' + key;
+      const label = STATES.find((state) => state.key === key && state.form === form)?.label;
+      transitionOption.textContent = label ? `${label} · ${name}` : option.textContent + ` · ${key}`;
+      transitionFrom.appendChild(transitionOption);
+      transitionTo.appendChild(transitionOption.cloneNode(true));
     }
   }
+  transitionTo.value = 'base/interact';
+  for (const select of [transitionFrom, transitionTo]) {
+    select.addEventListener('change', () => {
+      stopTransitionPreview();
+      updateTransitionFields();
+    });
+  }
+  for (const [key, input] of Object.entries(transitionFields)) {
+    input.addEventListener('input', () => {
+      if (input.value === '' || !Number.isFinite(input.valueAsNumber)) return;
+      const settings = transitionSettings(transitionKey());
+      settings[key] = key === 'mix' ? Math.max(0, input.valueAsNumber) : input.valueAsNumber;
+      transitions[transitionKey()] = settings;
+      saveLayout();
+    });
+  }
+  document.getElementById('preview-transition').addEventListener('click', beginTransitionPreview);
+  stopTransitionButton.addEventListener('click', stopTransitionPreview);
+  document.getElementById('reset-transition').addEventListener('click', () => {
+    delete transitions[transitionKey()];
+    stopTransitionPreview();
+    updateTransitionFields();
+    saveLayout();
+  });
   animSelect.addEventListener('change', () => {
     const [form, name] = animSelect.value.split('|');
-    if (form !== current.form) return;
+    if (form !== current.form) {
+      animSelect.value = current.form + '|' + animName;
+      return;
+    }
+    stopTransitionPreview();
     animName = name;
     const anim = models[form].findAnimation(name);
     animDuration = anim ? anim.duration : 1;
@@ -487,9 +656,10 @@ function buildUi() {
   for (const [group, axis, id] of FIELD_IDS) {
     const input = document.getElementById(id);
     input.addEventListener('input', () => {
-      const value = Number(input.value);
+      const value = input.valueAsNumber;
       if (!Number.isFinite(value)) return;
       layout[current.key][group][axis] = value;
+      saveStateGroup(current.key, group);
     });
   }
 
@@ -507,25 +677,11 @@ function buildUi() {
   });
   document.getElementById('reset-state').addEventListener('click', () => {
     layout[current.key] = defaultsFor(current.key, current.form);
+    delete savedStates[current.key];
     updateReadout();
+    saveLayout();
   });
-  document.getElementById('save').addEventListener('click', async () => {
-    const payload = {
-      version: 1,
-      operatorId: manifest.id,
-      states: {},
-    };
-    for (const [key, value] of Object.entries(layout)) {
-      const round = (v) => Math.round(v * 10) / 10;
-      payload.states[key] = {
-        dot: { x: round(value.dot.x), y: round(value.dot.y) },
-        card: { x: round(value.card.x), y: round(value.card.y) },
-        body: { x: round(value.body.x), y: round(value.body.y) },
-      };
-    }
-    const targets = await ipcRenderer.invoke('save-layout', JSON.stringify(payload, null, 2));
-    msgBox.textContent = '已导出：' + targets[0];
-  });
+  document.getElementById('save').addEventListener('click', () => saveLayout(true));
 
   ovCanvas.addEventListener('pointerdown', onPointerDown);
   window.addEventListener('pointermove', onPointerMove);
@@ -549,11 +705,17 @@ async function init() {
   buildUi();
   models.base = await loadModel('base');
   models.battle = await loadModel('battle');
+  const saved = await ipcRenderer.invoke('load-layout');
+  savedStates = { ...saved?.states };
+  transitions = { ...saved?.transitions };
   for (const state of STATES) {
-    layout[state.key] = defaultsFor(state.key, state.form);
+    const defaults = defaultsFor(state.key, state.form);
+    const entry = savedStates[state.key];
+    for (const group of Object.keys(defaults)) Object.assign(defaults[group], entry?.[group]);
+    layout[state.key] = defaults;
   }
   setState(STATES[0]);
-  statusBox.textContent = '原点 = 角色原始位置中心；拖动环点/消息窗口/人物，导出 layout.json';
+  statusBox.textContent = '调整自动保存，动画衔接在下次触发时生效';
   requestAnimationFrame(frame);
 }
 

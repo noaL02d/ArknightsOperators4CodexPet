@@ -1,6 +1,9 @@
 param(
   [switch]$Console,
-  [switch]$Clean
+  [switch]$Clean,
+  [switch]$WithEditor,
+  [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$')]
+  [string]$Version
 )
 
 $ErrorActionPreference = 'Stop'
@@ -8,9 +11,18 @@ $root = $PSScriptRoot
 $build = Join-Path $root 'build'
 $exe = Join-Path $build 'ArknightsPet.exe'
 
+if (-not $Console) {
+  $target = & g++ -dumpmachine
+  if ($LASTEXITCODE -ne 0 -or $target -ne 'x86_64-w64-mingw32') {
+    throw 'The Windows x64 release requires an x86_64-w64-mingw32 compiler.'
+  }
+}
+
 if ($Clean -and (Test-Path $build)) {
-  Remove-Item -LiteralPath (Join-Path $build '*.o') -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+  Get-ChildItem -LiteralPath $build -File -Filter *.o | Remove-Item -Force
+  foreach ($file in @($exe, (Join-Path $build 'pet.res'))) {
+    if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+  }
 }
 New-Item -ItemType Directory -Force -Path $build | Out-Null
 
@@ -29,6 +41,7 @@ $sources = @(
   (Join-Path $root 'src/spine_extension.cpp'),
   (Join-Path $root 'src/session.cpp'),
   (Join-Path $root 'src/card_window.cpp'),
+  (Join-Path $root 'src/codex_ui.cpp'),
   (Join-Path $root 'vendor/sqlite/sqlite3.c')
 )
 $sources += Get-ChildItem (Join-Path $root 'vendor/spine-cpp/src/spine') -Filter *.cpp |
@@ -96,10 +109,9 @@ $linkFlags = @()
 if ($Console) {
   $linkFlags += '-mconsole'
 } else {
-  $linkFlags += '-municode'
-  $linkFlags += '-mwindows'
+  $linkFlags += @('-municode', '-mwindows', '-s')
 }
-& g++ @linkFlags @objects $resource -o $exe -ld3d11 -ldxgi -ldcomp -luser32 -lgdi32 -lshell32 -lole32 -lwinmm -ladvapi32 -static-libgcc -static-libstdc++
+& g++ @linkFlags @objects $resource -o $exe -ld3d11 -ldxgi -ldcomp -luser32 -lgdi32 -lshell32 -lole32 -loleaut32 -luiautomationcore -luuid -lcomctl32 -lwinmm -ladvapi32 -static
 if ($LASTEXITCODE -ne 0) { throw 'link failed' }
 
 $size = (Get-Item $exe).Length / 1MB
@@ -111,4 +123,8 @@ if (Test-Path $assetsSource) {
   New-Item -ItemType Directory -Force -Path $assetsTarget | Out-Null
   Copy-Item -Path (Join-Path $assetsSource '*') -Destination $assetsTarget -Recurse -Force
   Write-Host 'copied assets'
+}
+
+if (-not $Console) {
+  & (Join-Path $root 'package-release.ps1') -Executable $exe -Version $Version -WithEditor:$WithEditor
 }

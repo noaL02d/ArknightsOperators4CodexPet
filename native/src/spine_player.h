@@ -10,6 +10,14 @@
 #include "pet_state.h"
 #include "renderer.h"
 
+namespace mini { struct Json; }
+
+struct LayoutTransition {
+  float mix = 0.12f;
+  float x = 0.0f;
+  float y = 0.0f;
+};
+
 struct OperatorManifest {
   std::string id;
   std::string name;
@@ -17,6 +25,7 @@ struct OperatorManifest {
   std::wstring skelPath[2];
   std::wstring atlasPath[2];
   std::map<std::string, std::string> animations[2];
+  std::map<std::string, LayoutTransition> transitions;
   std::string rootBone = "F_All";
   float rootClamp = 80.0f;
   float referenceHeight = 520.0f;
@@ -36,8 +45,14 @@ struct LayoutState {
   float bodyY = 0.0f;
 };
 
+struct PetLayout {
+  std::map<std::string, LayoutState> states;
+  std::map<std::string, LayoutTransition> transitions;
+};
+
 bool loadOperatorManifest(const std::wstring& assetRoot, const std::string& id,
                           OperatorManifest& out);
+LayoutTransition parseLayoutTransition(const mini::Json& json, LayoutTransition defaults = {});
 
 class SpinePlayer {
  public:
@@ -64,7 +79,7 @@ class SpinePlayer {
   void dumpAnimation(const std::string& petKey);
   void setSlotFilter(std::string filter) { slotFilter_ = std::move(filter); }
   void setReverseOrder(bool reverse) { reverseOrder_ = reverse; }
-  void setLayout(std::map<std::string, LayoutState> layout) { layout_ = std::move(layout); }
+  void setLayout(PetLayout layout);
 
  private:
   struct Anchor {
@@ -108,6 +123,12 @@ class SpinePlayer {
 
   PetPlan plan_;
   int stepIndex_ = 0;
+  bool stepComplete_ = false;
+  std::string currentAnimation_;
+  LayoutTransition transition_;
+  Anchor transitionStart_;
+  Anchor transitionOffset_;
+  float transitionElapsed_ = 0.0f;
   Anchor anchorBase_;
   Anchor cameraAnchor_;
   Anchor targetAnchor_;
@@ -132,5 +153,5 @@ class SpinePlayer {
   std::vector<float> clipPolygon_;
   spine::SlotData* clipEndSlot_ = nullptr;
   std::vector<float> hitTriangles_;
-  std::map<std::string, LayoutState> layout_;
+  PetLayout layout_;
 };

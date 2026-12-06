@@ -28,6 +28,13 @@ const std::regex kUuid(
     "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
     std::regex::icase);
 
+std::string lowerAscii(std::string text) {
+  for (char& c : text) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return text;
+}
+
 int64_t parseIso(const std::string& text) {
   int year = 0;
   int month = 0;
@@ -80,25 +87,144 @@ void SessionMonitor::applyLine(Runtime& runtime, const std::string& line) {
   if (const mini::Json* ts = root.find("timestamp")) timestamp = parseIso(ts->asText());
   if (timestamp > runtime.updatedAt) runtime.updatedAt = timestamp;
 
-  if (type->asText() != "event_msg") return;
   const mini::Json* payload = root.find("payload");
   if (!payload) return;
+
+  auto clearPending = [&] {
+    runtime.pendingCallId.clear();
+    runtime.pendingTurnId.clear();
+    runtime.pendingAt = 0;
+    runtime.pendingQuestions.clear();
+    if (runtime.status == SessionStatus::Waiting) runtime.status = SessionStatus::Running;
+  };
+
+  auto parseRequest = [&](const mini::Json& item) -> bool {
+    const mini::Json* name = item.find("name");
+    if (!name || name->asText() != "request_user_input") return false;
+    const mini::Json* arguments = item.find("arguments");
+    if (!arguments) return false;
+    mini::Json parsed;
+    const mini::Json* rootArgs = arguments;
+    if (arguments->type == mini::Json::Type::String) {
+      if (!mini::parseJson(arguments->text, parsed)) return false;
+      rootArgs = &parsed;
+    }
+    const mini::Json* questions = rootArgs->find("questions");
+    if (!questions || questions->type != mini::Json::Type::Array || questions->items.empty()) {
+      return false;
+    }
+
+    std::vector<PendingQuestion> result;
+    for (size_t i = 0; i < questions->items.size(); ++i) {
+      const mini::Json& source = questions->items[i];
+      if (source.type != mini::Json::Type::Object) continue;
+      const mini::Json* question = source.find("question");
+      if (!question || question->asText().empty()) continue;
+      PendingQuestion entry;
+      if (const mini::Json* id = source.find("id")) entry.id = id->asText(std::to_string(i));
+      if (entry.id.empty()) entry.id = std::to_string(i);
+      if (const mini::Json* header = source.find("header")) entry.header = header->asText();
+      entry.question = question->asText();
+      if (const mini::Json* other = source.find("isOther")) {
+        entry.isOther = other->asBool(true);
+      } else if (const mini::Json* other = source.find("is_other")) {
+        entry.isOther = other->asBool(true);
+      }
+      if (const mini::Json* options = source.find("options")) {
+        if (options->type == mini::Json::Type::Array) {
+          for (const mini::Json& option : options->items) {
+            if (option.type != mini::Json::Type::Object) continue;
+            const mini::Json* label = option.find("label");
+            if (!label || label->asText().empty()) continue;
+            PendingQuestionOption parsedOption;
+            parsedOption.label = label->asText();
+            if (const mini::Json* description = option.find("description")) {
+              parsedOption.description = description->asText();
+            }
+            entry.options.push_back(std::move(parsedOption));
+          }
+        }
+      }
+      result.push_back(std::move(entry));
+    }
+    if (result.empty()) return false;
+
+    std::string callId;
+    if (const mini::Json* id = item.find("call_id")) callId = id->asText();
+    if (callId.empty()) {
+      if (const mini::Json* id = item.find("id")) callId = id->asText();
+    }
+    if (callId.empty()) callId = "pending";
+    runtime.pendingCallId = std::move(callId);
+    runtime.pendingTurnId.clear();
+    if (const mini::Json* turn = item.find("turn_id")) runtime.pendingTurnId = turn->asText();
+    runtime.pendingAt = timestamp ? timestamp : nowUnixMs();
+    runtime.pendingQuestions = std::move(result);
+    runtime.status = SessionStatus::Waiting;
+    return true;
+  };
+
+  if (type->asText() == "response_item") {
+    const mini::Json* itemType = payload->find("type");
+    if (!itemType) return;
+    const std::string itemTypeName = lowerAscii(itemType->asText());
+    if (itemTypeName == "function_call" || itemTypeName == "custom_tool_call") {
+      parseRequest(*payload);
+    } else if (itemTypeName == "function_call_output" ||
+               itemTypeName == "custom_tool_call_output") {
+      const mini::Json* id = payload->find("call_id");
+      if (id && !runtime.pendingCallId.empty() && id->asText() == runtime.pendingCallId) {
+        clearPending();
+      }
+    }
+    return;
+  }
+
+  if (type->asText() != "event_msg") return;
   const mini::Json* eventType = payload->find("type");
   if (!eventType) return;
   const std::string& name = eventType->text;
   if (name == "task_started") {
+    clearPending();
+    runtime.planId.clear();
+    runtime.planText.clear();
     runtime.status = SessionStatus::Running;
     runtime.startedAt = timestamp;
   } else if (name == "task_complete") {
+    clearPending();
     runtime.status = SessionStatus::Done;
     runtime.completedAt = timestamp;
     if (!runtime.startedAt) runtime.startedAt = timestamp;
   } else if (name == "turn_aborted") {
+    clearPending();
+    runtime.planId.clear();
+    runtime.planText.clear();
     runtime.status = SessionStatus::Aborted;
     runtime.completedAt = timestamp;
   } else if (name == "error") {
+    clearPending();
+    runtime.planId.clear();
+    runtime.planText.clear();
     runtime.status = SessionStatus::Failed;
     runtime.completedAt = timestamp;
+  } else if (name == "item_completed") {
+    const mini::Json* item = payload->find("item");
+    if (!item || item->type != mini::Json::Type::Object) return;
+    const mini::Json* itemType = item->find("type");
+    if (!itemType) return;
+    const std::string itemTypeName = lowerAscii(itemType->asText());
+    if (itemTypeName == "plan") {
+      const mini::Json* id = item->find("id");
+      const mini::Json* text = item->find("text");
+      if (id && text && !id->asText().empty() && !text->asText().empty()) {
+        runtime.planId = id->asText();
+        runtime.planText = text->asText();
+      }
+    }
+    if (itemTypeName == "functioncall" || itemTypeName == "customtoolcall" ||
+        itemTypeName == "function_call" || itemTypeName == "custom_tool_call") {
+      parseRequest(*item);
+    }
   }
 }
 
@@ -274,6 +400,8 @@ void SessionMonitor::refreshReceipts(int64_t nowMs) {
 
 void SessionMonitor::rebuild() {
   std::vector<SessionMessage> list;
+  std::vector<PendingRequest> pending;
+  std::vector<PendingPlan> plans;
   for (const auto& entry : recent_) {
     auto runtime = runtimes_.find(entry.first);
     if (runtime == runtimes_.end()) continue;
@@ -291,15 +419,40 @@ void SessionMonitor::rebuild() {
     message.updatedAt = rt.updatedAt;
     message.unread = unread;
     bool isRunning = rt.status == SessionStatus::Running;
+    bool isWaiting = rt.status == SessionStatus::Waiting;
     bool isUnreadDone = rt.status == SessionStatus::Done && unread;
-    if (!isRunning && !isUnreadDone) continue;
+    if (rt.status == SessionStatus::Done && !rt.planId.empty()) {
+      plans.push_back(PendingPlan{entry.first, message.title, rt.planId,
+                                  rt.planText, rt.completedAt});
+    }
+    if (!isRunning && !isWaiting && !isUnreadDone) continue;
+    if (isWaiting && !rt.pendingCallId.empty() && !rt.pendingQuestions.empty()) {
+      PendingRequest request;
+      request.threadId = entry.first;
+      request.title = message.title;
+      request.callId = rt.pendingCallId;
+      request.turnId = rt.pendingTurnId;
+      request.requestedAt = rt.pendingAt;
+      request.questions = rt.pendingQuestions;
+      pending.push_back(std::move(request));
+    }
     list.push_back(std::move(message));
   }
-  std::sort(list.begin(), list.end(),
-            [](const SessionMessage& a, const SessionMessage& b) {
-              return a.sortTime() > b.sortTime();
-            });
+  std::sort(list.begin(), list.end(), [](const SessionMessage& a, const SessionMessage& b) {
+    const bool aWaiting = a.status == SessionStatus::Waiting;
+    const bool bWaiting = b.status == SessionStatus::Waiting;
+    if (aWaiting != bWaiting) return aWaiting;
+    if (aWaiting) return a.startedAt < b.startedAt;
+    return a.sortTime() > b.sortTime();
+  });
   if (list.size() > kMaxThreads) list.resize(kMaxThreads);
+  std::sort(pending.begin(), pending.end(), [](const PendingRequest& a, const PendingRequest& b) {
+    if (a.requestedAt != b.requestedAt) return a.requestedAt < b.requestedAt;
+    return a.threadId < b.threadId;
+  });
+  std::sort(plans.begin(), plans.end(), [](const PendingPlan& a, const PendingPlan& b) {
+    return a.completedAt > b.completedAt;
+  });
 
   bool changed = list.size() != visible_.size();
   if (!changed) {
@@ -310,12 +463,104 @@ void SessionMonitor::rebuild() {
       }
     }
   }
+  if (pending.size() != pending_.size()) {
+    changed = true;
+  } else {
+    for (size_t i = 0; i < pending.size(); ++i) {
+      if (pending[i].threadId != pending_[i].threadId ||
+          pending[i].callId != pending_[i].callId ||
+          pending[i].questions.size() != pending_[i].questions.size()) {
+        changed = true;
+        break;
+      }
+    }
+  }
+  if (plans.size() != plans_.size()) changed = true;
+  else for (size_t i = 0; i < plans.size(); ++i) {
+    if (plans[i].threadId != plans_[i].threadId || plans[i].planId != plans_[i].planId) {
+      changed = true;
+      break;
+    }
+  }
   visible_ = std::move(list);
+  pending_ = std::move(pending);
+  plans_ = std::move(plans);
   hasRunning_ = false;
   hasUnread_ = false;
+  hasWaiting_ = !pending_.empty() || !plans_.empty();
   for (const SessionMessage& message : visible_) {
     if (message.status == SessionStatus::Running) hasRunning_ = true;
     if (message.status == SessionStatus::Done) hasUnread_ = true;
   }
   if (changed) ++revision_;
+}
+
+bool SessionMonitor::runQuestionSelfTest(std::string* error) {
+  auto fail = [&](const char* message) {
+    if (error) *error = message;
+    return false;
+  };
+  Runtime runtime;
+  const std::string arguments =
+      R"({"questions":[{"id":"q1","header":"范围","question":"先做哪一部分？","options":[{"label":"完整实现","description":"包含界面和自动化"},{"label":"只做解析","description":"先验证数据链路"}]},{"id":"q2","header":"样式","question":"卡片是否保持固定尺寸？","options":[{"label":"固定尺寸","description":"超长内容滚动"},{"label":"按内容伸缩","description":"窗口会变高"}]}]})";
+  const std::string callLine =
+      R"({"timestamp":"2026-11-22T00:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"FunctionCall","name":"request_user_input","call_id":"call_question_1","arguments":)" +
+      arguments + R"(}}})";
+  applyLine(runtime, callLine);
+  if (runtime.status != SessionStatus::Waiting) return fail("waiting status not set");
+  if (runtime.pendingCallId != "call_question_1") return fail("call id not captured");
+  if (runtime.pendingQuestions.size() != 2) return fail("question count mismatch");
+  if (runtime.pendingQuestions[0].options.size() != 2) return fail("option count mismatch");
+  if (runtime.pendingQuestions[0].question != "先做哪一部分？") {
+    return fail("question text mismatch");
+  }
+
+  const std::string outputLine =
+      R"({"timestamp":"2026-11-22T00:00:01.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_question_1","output":"{\"answers\":{}}"}})";
+  applyLine(runtime, outputLine);
+  if (!runtime.pendingCallId.empty()) return fail("pending request not cleared");
+  if (!runtime.pendingQuestions.empty()) return fail("pending questions not cleared");
+  if (runtime.status != SessionStatus::Running) return fail("status did not return to running");
+
+  std::string escaped;
+  escaped.reserve(arguments.size() + 16);
+  for (char c : arguments) {
+    if (c == '"' || c == '\\') escaped.push_back('\\');
+    escaped.push_back(c);
+  }
+  Runtime responseRuntime;
+  const std::string responseLine =
+      "{\"timestamp\":\"2026-11-22T00:00:02.000Z\",\"type\":\"response_item\","
+      "\"payload\":{\"type\":\"function_call\",\"name\":\"request_user_input\","
+      "\"call_id\":\"call_question_2\",\"arguments\":\"" +
+      escaped + "\"}}";
+  applyLine(responseRuntime, responseLine);
+  if (responseRuntime.status != SessionStatus::Waiting ||
+      responseRuntime.pendingQuestions.size() != 2) {
+    return fail("response_item question parsing failed");
+  }
+  Runtime noOtherRuntime;
+  const std::string noOtherLine =
+      R"({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"call_no_other","arguments":{"questions":[{"id":"choice","question":"选择范围？","is_other":false,"options":[{"label":"仅当前","description":"只改这一项"}]}]}}})";
+  applyLine(noOtherRuntime, noOtherLine);
+  if (noOtherRuntime.pendingQuestions.size() != 1 ||
+      noOtherRuntime.pendingQuestions[0].isOther ||
+      noOtherRuntime.pendingQuestions[0].options.size() != 1) {
+    return fail("is_other option parsing failed");
+  }
+  Runtime planRuntime;
+  applyLine(planRuntime,
+            R"({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"Plan","id":"plan_1","text":"# 实施方案"}}})");
+  applyLine(planRuntime,
+            R"({"type":"event_msg","payload":{"type":"task_complete"}})");
+  if (planRuntime.planId != "plan_1" || planRuntime.planText != "# 实施方案" ||
+      planRuntime.status != SessionStatus::Done) {
+    return fail("completed plan not captured");
+  }
+  applyLine(planRuntime,
+            R"({"type":"event_msg","payload":{"type":"task_started"}})");
+  if (!planRuntime.planId.empty() || !planRuntime.planText.empty()) {
+    return fail("plan not cleared on next turn");
+  }
+  return true;
 }

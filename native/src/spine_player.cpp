@@ -113,6 +113,16 @@ spine::BlendMode blendForSlot(spine::Slot* slot) {
 
 }  // namespace
 
+LayoutTransition parseLayoutTransition(const mini::Json& json, LayoutTransition defaults) {
+  auto number = [&](const char* key, float fallback) {
+    const mini::Json* value = json.find(key);
+    float result = value ? static_cast<float>(value->asNumber(fallback)) : fallback;
+    return std::isfinite(result) ? result : fallback;
+  };
+  return {std::max(0.0f, number("mix", defaults.mix)),
+          number("x", defaults.x), number("y", defaults.y)};
+}
+
 bool loadOperatorManifest(const std::wstring& assetRoot, const std::string& id,
                           OperatorManifest& out) {
   out = OperatorManifest();
@@ -130,6 +140,14 @@ bool loadOperatorManifest(const std::wstring& assetRoot, const std::string& id,
       root.find("referenceHeight") ? root.find("referenceHeight")->asNumber(520) : 520);
   out.referenceWidth = static_cast<float>(
       root.find("referenceWidth") ? root.find("referenceWidth")->asNumber(600) : 600);
+  if (const auto* transitions = root.find("transitions");
+      transitions && transitions->type == mini::Json::Type::Object) {
+    for (const auto& entry : transitions->fields) {
+      if (entry.second.type == mini::Json::Type::Object) {
+        out.transitions.emplace(entry.first, parseLayoutTransition(entry.second));
+      }
+    }
+  }
   if (const mini::Json* avatar = root.find("avatar")) {
     out.avatarPath = directory + L"\\" + widen(avatar->asText());
   }
@@ -161,6 +179,9 @@ SpinePlayer::~SpinePlayer() { shutdown(); }
 
 void SpinePlayer::shutdown() {
   activeEntry_ = nullptr;
+  stepComplete_ = false;
+  currentAnimation_.clear();
+  transitionOffset_ = {};
   if (state_) {
     delete state_;
     state_ = nullptr;
@@ -325,10 +346,9 @@ void SpinePlayer::setModel(Form form) {
   if (skeleton_) delete skeleton_;
   skeleton_ = new spine::Skeleton(model.data);
   skeleton_->setToSetupPose();
+  if (state_) delete state_;
   if (stateData_) delete stateData_;
   stateData_ = new spine::AnimationStateData(model.data);
-  stateData_->setDefaultMix(0.12f);
-  if (state_) delete state_;
   state_ = new spine::AnimationState(stateData_);
   state_->setListener(&listener_);
 }
@@ -357,28 +377,49 @@ void SpinePlayer::play(const PetPlan& plan) {
   plan_ = filtered;
   stepIndex_ = 0;
   anchorBase_ = anchorFor(plan_.steps.back());
-  float bodyX = 0.0f;
-  float bodyY = 0.0f;
-  auto layoutEntry = layout_.find(plan_.steps.back().anim);
-  if (layoutEntry != layout_.end()) {
-    bodyX = layoutEntry->second.bodyX;
-    bodyY = layoutEntry->second.bodyY;
-  }
-  anchorOffsetX_ = bodyX;
-  anchorOffsetY_ = bodyY;
-  targetAnchor_.x = (anchorBase_.x + bodyX) * static_cast<float>(facing_);
-  targetAnchor_.y = anchorBase_.y + bodyY;
+  updateCamera();
   playStep(0);
+}
+
+void SpinePlayer::setLayout(PetLayout layout) {
+  layout_ = std::move(layout);
+  if (!plan_.steps.empty()) updateCamera();
+}
+
+void SpinePlayer::updateCamera() {
+  auto layoutEntry = layout_.states.find(plan_.steps.back().anim);
+  anchorOffsetX_ = layoutEntry == layout_.states.end() ? 0.0f : layoutEntry->second.bodyX;
+  anchorOffsetY_ = layoutEntry == layout_.states.end() ? 0.0f : layoutEntry->second.bodyY;
+  targetAnchor_.x = (anchorBase_.x + anchorOffsetX_) * static_cast<float>(facing_);
+  targetAnchor_.y = anchorBase_.y + anchorOffsetY_;
 }
 
 void SpinePlayer::playStep(int index) {
   if (!state_ || !manifest_) return;
   const Step& step = plan_.steps[static_cast<size_t>(index)];
+  auto animationId = [](Form form, const std::string& key) {
+    return (form == Form::Base ? "base/" : "battle/") + key;
+  };
+  transition_ = LayoutTransition{};
+  if (!currentAnimation_.empty()) {
+    const auto key = animationId(form_, currentAnimation_) + ">" + animationId(step.model, step.anim);
+    auto pair = layout_.transitions.find(key);
+    if (pair != layout_.transitions.end()) {
+      transition_ = pair->second;
+    } else if (auto preset = manifest_->transitions.find(key); preset != manifest_->transitions.end()) {
+      transition_ = preset->second;
+    }
+  }
+  transitionStart_ = transitionOffset_;
+  transitionElapsed_ = 0.0f;
+  stepComplete_ = false;
   if (step.model != form_) setModel(step.model);
   const auto& animations = manifest_->animations[step.model == Form::Base ? 0 : 1];
   auto it = animations.find(step.anim);
   if (it == animations.end()) return;
   spine::TrackEntry* entry = state_->setAnimation(0, it->second.c_str(), step.loop);
+  entry->setMixDuration(transition_.mix);
+  currentAnimation_ = step.anim;
   bool isLast = index == static_cast<int>(plan_.steps.size()) - 1;
   if (step.loop) {
     activeEntry_ = nullptr;
@@ -400,7 +441,7 @@ void SpinePlayer::advance() {
 }
 
 void SpinePlayer::onComplete(spine::AnimationState* state, spine::TrackEntry* entry) {
-  if (state == state_ && entry == activeEntry_ && entry) advance();
+  if (state == state_ && entry == activeEntry_ && entry) stepComplete_ = true;
 }
 
 void SpinePlayer::Listener::callback(spine::AnimationState* state, spine::EventType type,
@@ -410,7 +451,13 @@ void SpinePlayer::Listener::callback(spine::AnimationState* state, spine::EventT
 
 void SpinePlayer::update(float deltaSeconds) {
   if (!ready_ || !skeleton_ || !state_) return;
-  state_->update(std::min(deltaSeconds, 0.05f));
+  // Switching models can destroy the AnimationState that delivered Complete.
+  if (stepComplete_) {
+    stepComplete_ = false;
+    advance();
+  }
+  const float dt = std::min(deltaSeconds, 0.05f);
+  state_->update(dt);
   state_->apply(*skeleton_);
   spine::Bone* bone = skeleton_->findBone(manifest_->rootBone.c_str());
   if (bone) {
@@ -420,6 +467,12 @@ void SpinePlayer::update(float deltaSeconds) {
     bone->setX(std::max(baseX - clamp, std::min(baseX + clamp, bone->getX())));
     bone->setY(std::max(baseY - clamp, std::min(baseY + clamp, bone->getY())));
   }
+  transitionElapsed_ += dt;
+  float blend = transition_.mix > 0.0f ? std::min(1.0f, transitionElapsed_ / transition_.mix) : 1.0f;
+  transitionOffset_.x = transitionStart_.x * (1.0f - blend) + transition_.x * blend;
+  transitionOffset_.y = transitionStart_.y * (1.0f - blend) + transition_.y * blend;
+  skeleton_->setX(transitionOffset_.x * static_cast<float>(facing_));
+  skeleton_->setY(transitionOffset_.y);
   skeleton_->setScaleX(static_cast<float>(facing_));
   skeleton_->updateWorldTransform();
   float lerp = std::min(1.0f, deltaSeconds * 9.0f);
@@ -737,8 +790,8 @@ bool SpinePlayer::dotScreenPosition(float& screenX, float& screenY) const {
   const Model& model = models_[form_ == Form::Base ? 0 : 1];
   std::string key;
   if (!plan_.steps.empty()) key = plan_.steps.back().anim;
-  auto override = layout_.find(key);
-  if (override != layout_.end() && override->second.hasDot) {
+  auto override = layout_.states.find(key);
+  if (override != layout_.states.end() && override->second.hasDot) {
     float worldX = override->second.dotX * static_cast<float>(facing_);
     float worldY = override->second.dotY;
     float cameraY = cameraAnchor_.y + zoom_ * viewportHeight_ * 0.5f - zoom_ * bottomMargin_;
@@ -784,8 +837,8 @@ bool SpinePlayer::cardAnchor(float& centerX, float& lineY) const {
   const Model& model = models_[form_ == Form::Base ? 0 : 1];
   std::string key;
   if (!plan_.steps.empty()) key = plan_.steps.back().anim;
-  auto override = layout_.find(key);
-  if (override != layout_.end() && override->second.hasCard) {
+  auto override = layout_.states.find(key);
+  if (override != layout_.states.end() && override->second.hasCard) {
     float worldX = override->second.cardX * static_cast<float>(facing_);
     float worldY = override->second.cardY;
     float cameraY = cameraAnchor_.y + zoom_ * viewportHeight_ * 0.5f - zoom_ * bottomMargin_;

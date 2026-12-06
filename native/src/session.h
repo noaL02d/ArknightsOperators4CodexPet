@@ -6,7 +6,44 @@
 #include <string>
 #include <vector>
 
-enum class SessionStatus { Idle, Running, Done, Aborted, Failed };
+enum class SessionStatus { Idle, Running, Waiting, Done, Aborted, Failed };
+
+struct PendingQuestionOption {
+  std::string label;
+  std::string description;
+};
+
+struct PendingQuestion {
+  std::string id;
+  std::string header;
+  std::string question;
+  bool isOther = true;
+  std::vector<PendingQuestionOption> options;
+};
+
+struct PendingRequest {
+  std::string threadId;
+  std::string title;
+  std::string callId;
+  std::string turnId;
+  int64_t requestedAt = 0;
+  std::vector<PendingQuestion> questions;
+};
+
+struct PendingPlan {
+  std::string threadId;
+  std::string title;
+  std::string planId;
+  std::string text;
+  int64_t completedAt = 0;
+};
+
+struct QuestionAnswer {
+  int option = -1;
+  std::string custom;
+
+  bool answered() const { return option >= 0 || !custom.empty(); }
+};
 
 struct SessionMessage {
   std::string threadId;
@@ -29,9 +66,13 @@ class SessionMonitor {
   void refreshReceipts(int64_t nowMs);
 
   const std::vector<SessionMessage>& visible() const { return visible_; }
+  const std::vector<PendingRequest>& pending() const { return pending_; }
+  const std::vector<PendingPlan>& plans() const { return plans_; }
   bool hasRunning() const { return hasRunning_; }
   bool hasUnread() const { return hasUnread_; }
+  bool hasWaiting() const { return hasWaiting_; }
   uint64_t revision() const { return revision_; }
+  bool runQuestionSelfTest(std::string* error = nullptr);
 
  private:
   struct Runtime {
@@ -42,6 +83,12 @@ class SessionMonitor {
     int64_t startedAt = 0;
     int64_t completedAt = 0;
     int64_t updatedAt = 0;
+    std::string pendingCallId;
+    std::string pendingTurnId;
+    int64_t pendingAt = 0;
+    std::vector<PendingQuestion> pendingQuestions;
+    std::string planId;
+    std::string planText;
   };
 
   void refreshIndex(int64_t nowMs);
@@ -56,8 +103,11 @@ class SessionMonitor {
   std::map<std::string, Runtime> runtimes_;
   std::map<std::string, bool> unread_;
   std::vector<SessionMessage> visible_;
+  std::vector<PendingRequest> pending_;
+  std::vector<PendingPlan> plans_;
   bool hasRunning_ = false;
   bool hasUnread_ = false;
+  bool hasWaiting_ = false;
   uint64_t revision_ = 0;
   int64_t indexAt_ = 0;
   int64_t scanAt_ = 0;

@@ -59,6 +59,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1 -Console # 
    `消息窗口：水平对齐角色头部中心，垂直紧贴头顶`
 4. 推送并发 PR；涉及资源体积（PNG/模型）时说明来源与尺寸。
 
+## 发布
+
+用计划打标签的干净检出执行以下命令，将示例版本替换为本次版本。需要登录 GitHub CLI，并拥有发布权限。
+
+```powershell
+$version = '1.2.0'
+$tag = "v$version"
+$pet = "release/ArknightsPet-$version-win64.zip"
+$editor = "release/ArknightsPetLayoutEditor-$version-win64.zip"
+
+powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1 -Clean -Version $version -WithEditor
+# 构建成功后，分别解压两个 ZIP 并验证主程序。
+git tag -a $tag -m $tag
+git push origin "refs/tags/$tag"
+gh release create $tag $pet $editor --verify-tag --title $tag --generate-notes
+```
+
+桌宠 ZIP 包含程序、`pet.json` 声明的干员素材和 Spine 许可证。
+编辑器 ZIP 附带 Electron 运行时，首次打包需要联网下载，后续构建使用已校验的缓存。
+Git 保存源码和构建脚本，两个 ZIP 通过同一 GitHub Release 的 Assets 分发。
+
 ## 资源与版权
 
 - 新增干员请用 `scripts/fetch-asset.mjs` 从 PRTS 拉取，不要手工改纹理尺寸；

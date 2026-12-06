@@ -5,13 +5,17 @@
 #include <timeapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "codex_ui.h"
 #include "image.h"
 #include "json.h"
 #include "log.h"
@@ -26,6 +30,7 @@ constexpr int kTimerFrame = 1;
 constexpr int kTimerWatch = 2;
 constexpr int kTimerSession = 3;
 constexpr UINT kTrayMessage = WM_APP + 1;
+constexpr UINT kUiSubmitDone = WM_APP + 25;
 constexpr UINT kTrayId = 1;
 constexpr float kBaseHeight = 375.0f;
 constexpr float kDefaultScale = 0.56f;
@@ -82,6 +87,15 @@ struct App {
   bool dotVisible = false;
   uint64_t cardRevision = 0;
   bool cardDismissed = false;
+  std::string lastAutoPendingCall;
+  std::atomic_bool uiSubmitActive{false};
+  std::thread uiSubmitThread;
+  std::mutex uiResultMutex;
+  CodexUiResult uiResult;
+  bool uiResultReady = false;
+  std::string uiSubmitThreadId;
+  std::string uiSubmitCallId;
+  bool uiSubmitIsPlan = false;
   PetStateMachine stateMachine;
   OperatorManifest manifest;
   Config config;
@@ -160,14 +174,17 @@ std::wstring configDirectory() {
   return dir;
 }
 
-std::map<std::string, LayoutState> loadLayoutFile() {
-  std::map<std::string, LayoutState> layout;
-  std::string text;
-  if (!readFileText(configDirectory() + L"\\layout.json", text)) {
-    if (!readFileText(moduleDirectory() + L"\\layout.json", text)) return layout;
+PetLayout parseLayout(const mini::Json& root) {
+  PetLayout layout;
+  const mini::Json* transitions = root.find("transitions");
+  if (transitions && transitions->type == mini::Json::Type::Object) {
+    for (const auto& entry : transitions->fields) {
+      if (entry.second.type != mini::Json::Type::Object) continue;
+      const auto preset = g_app.manifest.transitions.find(entry.first);
+      const auto defaults = preset == g_app.manifest.transitions.end() ? LayoutTransition{} : preset->second;
+      layout.transitions.emplace(entry.first, parseLayoutTransition(entry.second, defaults));
+    }
   }
-  mini::Json root;
-  if (!mini::parseJson(text, root)) return layout;
   const mini::Json* states = root.find("states");
   if (!states || states->type != mini::Json::Type::Object) return layout;
   auto readPoint = [](const mini::Json* point, float& x, float& y) {
@@ -185,9 +202,29 @@ std::map<std::string, LayoutState> loadLayoutFile() {
     state.hasDot = readPoint(entry.second.find("dot"), state.dotX, state.dotY);
     state.hasCard = readPoint(entry.second.find("card"), state.cardX, state.cardY);
     readPoint(entry.second.find("body"), state.bodyX, state.bodyY);
-    layout[entry.first] = state;
+    layout.states[entry.first] = state;
   }
   return layout;
+}
+
+void refreshLayout() {
+  static const std::wstring userPath = configDirectory() + L"\\layout.json";
+  static const std::wstring localPath = moduleDirectory() + L"\\layout.json";
+  static std::string applied;
+  const std::wstring& path = fileExists(userPath) ? userPath : localPath;
+  if (!fileExists(path)) {
+    if (!applied.empty()) {
+      g_app.player.setLayout({});
+      applied.clear();
+    }
+    return;
+  }
+  std::string text;
+  if (!readFileText(path, text) || text == applied) return;
+  mini::Json root;
+  if (!mini::parseJson(text, root) || root.type != mini::Json::Type::Object) return;
+  g_app.player.setLayout(parseLayout(root));
+  applied = std::move(text);
 }
 
 void loadConfig(Config& config) {
@@ -366,7 +403,13 @@ void drawDot() {
   float g = 0.58f;
   float b = 0.65f;
   float a = 0.9f;
-  if (g_app.monitor.hasRunning()) {
+  if (g_app.monitor.hasWaiting()) {
+    r = 1.0f;
+    g = 0.78f;
+    b = 0.34f;
+    float t = static_cast<float>(nowMilliseconds() / 1000.0);
+    a = 0.82f + 0.18f * (0.5f + 0.5f * std::sin(t * 3.8f));
+  } else if (g_app.monitor.hasRunning()) {
     r = 0.35f;
     g = 0.65f;
     b = 1.0f;
@@ -452,20 +495,55 @@ void followCard() {
 
 void syncCard(bool force) {
   const auto& messages = g_app.monitor.visible();
-  if (messages.empty()) {
+  const auto& pending = g_app.monitor.pending();
+  const auto& plans = g_app.monitor.plans();
+  const bool canShow = !g_app.userHidden && g_app.codexRunning;
+  if (messages.empty() && pending.empty() && plans.empty()) {
     if (g_app.card.visible()) g_app.card.hide();
     g_app.cardDismissed = false;
+    g_app.lastAutoPendingCall.clear();
     return;
   }
   if (!force && g_app.monitor.revision() == g_app.cardRevision) return;
   g_app.cardRevision = g_app.monitor.revision();
-  PETLOG("pet: sessions=%zu\n", g_app.monitor.visible().size());
-  for (const SessionMessage& message : g_app.monitor.visible()) {
-    PETLOG("  %s %s %lld\n", message.status == SessionStatus::Running ? "running" : "done",
-           message.threadId.c_str(), static_cast<long long>(message.sortTime()));
+  PETLOG("pet: sessions=%zu pending=%zu\n", messages.size(), pending.size());
+  for (const SessionMessage& message : messages) {
+    const char* status = message.status == SessionStatus::Waiting
+                             ? "waiting"
+                             : (message.status == SessionStatus::Running ? "running" : "done");
+    PETLOG("  %s %s %lld\n", status, message.threadId.c_str(),
+           static_cast<long long>(message.sortTime()));
   }
-  g_app.card.setMessages(messages, g_app.dpiScale);
-  if (!g_app.cardDismissed) positionCardWindow();
+
+  bool openView = false;
+  if (!pending.empty()) {
+    const std::string& firstCall = pending.front().callId;
+    if (firstCall != g_app.lastAutoPendingCall) {
+      g_app.lastAutoPendingCall = firstCall;
+      g_app.cardDismissed = false;
+      openView = true;
+    }
+    g_app.card.setPending(pending, g_app.dpiScale, openView);
+    if (canShow && (openView || (!g_app.cardDismissed && !g_app.card.visible()))) {
+      positionCardWindow();
+    }
+  } else if (!plans.empty()) {
+    const PendingPlan& plan = plans.front();
+    const std::string key = "plan:" + plan.planId;
+    if (key != g_app.lastAutoPendingCall) {
+      g_app.lastAutoPendingCall = key;
+      g_app.cardDismissed = false;
+      openView = true;
+    }
+    g_app.card.setPlan(plan, g_app.dpiScale);
+    if (canShow && (openView || (!g_app.cardDismissed && !g_app.card.visible()))) {
+      positionCardWindow();
+    }
+  } else {
+    g_app.lastAutoPendingCall.clear();
+    g_app.card.setMessages(messages, g_app.dpiScale);
+    if (canShow && !g_app.cardDismissed && g_app.card.visible()) positionCardWindow();
+  }
 }
 
 void toggleCard() {
@@ -474,9 +552,110 @@ void toggleCard() {
     g_app.cardDismissed = true;
     return;
   }
+  const auto& pending = g_app.monitor.pending();
+  if (!pending.empty()) {
+    g_app.cardDismissed = false;
+    g_app.card.setPending(pending, g_app.dpiScale, true);
+    positionCardWindow();
+    return;
+  }
+  if (!g_app.monitor.plans().empty()) {
+    g_app.cardDismissed = false;
+    g_app.card.setPlan(g_app.monitor.plans().front(), g_app.dpiScale);
+    positionCardWindow();
+    return;
+  }
   if (g_app.monitor.visible().empty()) return;
   g_app.cardDismissed = false;
-  syncCard(true);
+  g_app.card.setMessages(g_app.monitor.visible(), g_app.dpiScale);
+  positionCardWindow();
+}
+
+int pendingIndexForThread(const std::string& threadId) {
+  const auto& pending = g_app.card.pending();
+  for (size_t i = 0; i < pending.size(); ++i) {
+    if (pending[i].threadId == threadId) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+void startQuestionSubmission() {
+  const PendingRequest* request = g_app.card.currentRequest();
+  if (!request) {
+    g_app.card.setSubmissionResult(false, L"没有待回答的问题");
+    return;
+  }
+  if (g_app.uiSubmitActive.load()) {
+    g_app.card.setSubmissionResult(false, L"已有提交正在处理");
+    return;
+  }
+  std::vector<QuestionAnswer> answers = g_app.card.currentAnswers();
+  if (answers.size() != request->questions.size()) {
+    g_app.card.setSubmissionResult(false, L"回答数量与问题数量不一致");
+    return;
+  }
+  for (const QuestionAnswer& answer : answers) {
+    if (!answer.answered()) {
+      g_app.card.setSubmissionResult(false, L"还有未回答的题目");
+      return;
+    }
+  }
+  if (g_app.uiSubmitThread.joinable()) g_app.uiSubmitThread.join();
+  {
+    std::lock_guard<std::mutex> lock(g_app.uiResultMutex);
+    g_app.uiResultReady = false;
+    g_app.uiResult = {};
+  }
+  PendingRequest requestCopy = *request;
+  g_app.uiSubmitThreadId = requestCopy.threadId;
+  g_app.uiSubmitCallId = requestCopy.callId;
+  g_app.uiSubmitIsPlan = false;
+  g_app.uiSubmitActive = true;
+  g_app.card.setSubmitting(true);
+  g_app.uiSubmitThread = std::thread([requestCopy, answers] {
+    CodexUiResult result;
+    codexUiSubmit(requestCopy, answers, result);
+    {
+      std::lock_guard<std::mutex> lock(g_app.uiResultMutex);
+      g_app.uiResult = result;
+      g_app.uiResultReady = true;
+    }
+    g_app.uiSubmitActive = false;
+    if (g_app.window) PostMessageW(g_app.window, kUiSubmitDone, 0, 0);
+  });
+}
+
+void startPlanSubmission(bool implement) {
+  const PendingPlan* plan = g_app.card.currentPlan();
+  if (!plan) return;
+  if (g_app.uiSubmitActive.load()) {
+    g_app.card.setSubmissionResult(false, L"已有提交正在处理");
+    return;
+  }
+  const auto answers = g_app.card.currentAnswers();
+  const std::string revision = answers.empty() ? std::string() : answers[0].custom;
+  if (!implement && revision.empty()) {
+    g_app.card.setSubmissionResult(false, L"请输入修改意见");
+    return;
+  }
+  if (g_app.uiSubmitThread.joinable()) g_app.uiSubmitThread.join();
+  PendingPlan planCopy = *plan;
+  g_app.uiSubmitThreadId = planCopy.threadId;
+  g_app.uiSubmitCallId = planCopy.planId;
+  g_app.uiSubmitIsPlan = true;
+  g_app.uiSubmitActive = true;
+  g_app.card.setSubmitting(true);
+  g_app.uiSubmitThread = std::thread([planCopy, revision, implement] {
+    CodexUiResult result;
+    codexUiPlanAction(planCopy, revision, implement, result);
+    {
+      std::lock_guard<std::mutex> lock(g_app.uiResultMutex);
+      g_app.uiResult = result;
+      g_app.uiResultReady = true;
+    }
+    g_app.uiSubmitActive = false;
+    if (g_app.window) PostMessageW(g_app.window, kUiSubmitDone, 0, 0);
+  });
 }
 
 double nowMilliseconds() {
@@ -510,6 +689,7 @@ void updateVisibility() {
                  g_app.windowPosition.x, g_app.windowPosition.y, 0, 0,
                  SWP_NOACTIVATE | SWP_NOSIZE);
     renderFrame();
+    if (!g_app.cardDismissed && !g_app.monitor.pending().empty()) syncCard(true);
   } else {
     ShowWindow(g_app.window, SW_HIDE);
     g_app.card.hide();
@@ -518,6 +698,7 @@ void updateVisibility() {
 }
 
 void playPlan(PetPlan plan) {
+  refreshLayout();
   g_app.player.play(plan);
 }
 
@@ -948,6 +1129,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
       }
       if (wParam == kTimerSession) {
+        refreshLayout();
         int64_t now = nowUnixMs();
         g_app.monitor.tick(now);
         g_app.monitor.refreshReceipts(now);
@@ -960,11 +1142,53 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       return 0;
     case CardWindow::kRowClick: {
       int index = static_cast<int>(wParam);
-      const auto& messages = g_app.card.messages();
+      const auto messages = g_app.card.messages();
       if (index >= 0 && index < static_cast<int>(messages.size())) {
+        const int pendingIndex = pendingIndexForThread(messages[index].threadId);
+        if (pendingIndex >= 0) {
+          g_app.card.showPending(static_cast<size_t>(pendingIndex));
+          g_app.cardDismissed = false;
+          positionCardWindow();
+          return 0;
+        }
         openCodex(messages[index].threadId);
         g_app.card.hide();
         g_app.cardDismissed = true;
+      }
+      return 0;
+    }
+    case CardWindow::kOpenThread: {
+      const PendingRequest* request = g_app.card.currentRequest();
+      if (request) openCodex(request->threadId);
+      return 0;
+    }
+    case CardWindow::kShowList:
+      g_app.card.setMessages(g_app.monitor.visible(), g_app.dpiScale);
+      if (g_app.card.visible()) positionCardWindow();
+      return 0;
+    case CardWindow::kSubmitQuestion:
+      startQuestionSubmission();
+      return 0;
+    case CardWindow::kSubmitPlan:
+      startPlanSubmission(wParam != 0);
+      return 0;
+    case kUiSubmitDone: {
+      if (g_app.uiSubmitThread.joinable()) g_app.uiSubmitThread.join();
+      CodexUiResult result;
+      {
+        std::lock_guard<std::mutex> lock(g_app.uiResultMutex);
+        result = g_app.uiResult;
+        g_app.uiResultReady = false;
+      }
+      const PendingRequest* current = g_app.card.currentRequest();
+      const PendingPlan* currentPlan = g_app.card.currentPlan();
+      if ((g_app.uiSubmitIsPlan && currentPlan &&
+           currentPlan->threadId == g_app.uiSubmitThreadId &&
+           currentPlan->planId == g_app.uiSubmitCallId) ||
+          (!g_app.uiSubmitIsPlan && current &&
+           current->threadId == g_app.uiSubmitThreadId &&
+           current->callId == g_app.uiSubmitCallId)) {
+        g_app.card.setSubmissionResult(result.ok, result.message);
       }
       return 0;
     }
@@ -983,6 +1207,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_DESTROY:
       KillTimer(window, kTimerWatch);
       KillTimer(window, kTimerSession);
+      if (g_app.uiSubmitThread.joinable()) g_app.uiSubmitThread.detach();
       g_app.card.destroy();
       PostQuitMessage(0);
       return 0;
@@ -1091,12 +1316,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   std::wstring snapshotPath;
   bool selfTest = false;
+  bool selfTestQuestions = false;
+  bool dumpCodexUi = false;
   std::string dumpKey;
   for (int i = 1; i < argc; ++i) {
     if (_wcsicmp(argv[i], L"--snapshot") == 0 && i + 1 < argc) {
       snapshotPath = argv[i + 1];
     } else if (_wcsicmp(argv[i], L"--selftest") == 0) {
       selfTest = true;
+    } else if (_wcsicmp(argv[i], L"--selftest-questions") == 0) {
+      selfTestQuestions = true;
+    } else if (_wcsicmp(argv[i], L"--dump-codex-ui") == 0) {
+      dumpCodexUi = true;
     } else if (_wcsicmp(argv[i], L"--dump") == 0 && i + 1 < argc) {
       dumpKey = narrow(argv[i + 1]);
     } else if (_wcsicmp(argv[i], L"--slot") == 0 && i + 1 < argc) {
@@ -1128,6 +1359,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
   if (selfTest) {
     runSelfTest();
+    return 0;
+  }
+  if (selfTestQuestions) {
+    SessionMonitor monitor;
+    std::string error;
+    const bool ok = monitor.runQuestionSelfTest(&error);
+    printf("question parser: %s%s%s\n", ok ? "PASS" : "FAIL", error.empty() ? "" : " - ",
+           error.c_str());
+    return ok ? 0 : 1;
+  }
+  if (dumpCodexUi) {
+    const std::string dump = codexUiDump();
+    fputs(dump.c_str(), stdout);
     return 0;
   }
   if (!dumpKey.empty()) {
@@ -1209,7 +1453,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   }
   g_app.stateMachine.reset(g_app.config.form, g_app.config.baseState, g_app.config.battleState);
   g_app.player.setOnIdle([] { g_app.stateMachine.markIdle(); });
-  g_app.player.setLayout(loadLayoutFile());
+  refreshLayout();
   g_app.card.create(instance, g_app.window);
   applyViewportSize();
   g_app.player.play(g_app.stateMachine.idlePlan());

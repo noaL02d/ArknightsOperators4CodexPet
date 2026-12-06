@@ -4,6 +4,25 @@ const path = require('node:path');
 
 const root = path.resolve(__dirname, '../..');
 
+function layoutPaths() {
+  const appData = process.env.APPDATA || app.getPath('appData');
+  return [
+    path.join(app.isPackaged ? path.dirname(process.execPath) : root, 'layout.json'),
+    path.join(appData, 'ArknightsOperators4CodexPet', 'layout.json'),
+  ];
+}
+
+function writeLayout(target, text) {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const temporary = target + '.' + process.pid + '.tmp';
+  try {
+    fs.writeFileSync(temporary, text, 'utf8');
+    fs.renameSync(temporary, target);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
 app.whenReady().then(async () => {
   const win = new BrowserWindow({
     width: 1280,
@@ -16,16 +35,26 @@ app.whenReady().then(async () => {
   });
   win.removeMenu();
 
-  ipcMain.handle('save-layout', async (_event, text) => {
-    const targets = [
-      path.join(root, 'layout.json'),
-      path.join(app.getPath('appData'), 'ArknightsOperators4CodexPet', 'layout.json'),
-    ];
-    for (const target of targets) {
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, text, 'utf8');
+  ipcMain.handle('load-layout', () => {
+    const [exportPath, userPath] = layoutPaths();
+    const candidates = [userPath];
+    if (!app.isPackaged) candidates.push(path.join(root, 'native', 'build', 'layout.json'));
+    candidates.push(exportPath);
+    for (const target of candidates) {
+      try {
+        return JSON.parse(fs.readFileSync(target, 'utf8'));
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
     }
-    return targets;
+    return {};
+  });
+
+  ipcMain.handle('save-layout', (_event, text, exportCopy) => {
+    const [exportPath, userPath] = layoutPaths();
+    writeLayout(userPath, text);
+    if (exportCopy) writeLayout(exportPath, text);
+    return exportCopy ? exportPath : userPath;
   });
 
   await win.loadFile(path.join(__dirname, 'index.html'));

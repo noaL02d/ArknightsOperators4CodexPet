@@ -65,6 +65,24 @@
           <input id="time" type="range" min="0" max="1000" value="0" />
         </div>
         <div>
+          <div class="label">动画衔接</div>
+          <label class="label" for="transition-from">起始动画</label>
+          <select id="transition-from"></select>
+          <label class="label" for="transition-to">目标动画</label>
+          <select id="transition-to"></select>
+          <div class="fields" style="margin-top: 6px">
+            <label>混合时长（秒）<input id="transition-mix" type="number" min="0" step="0.01" /></label>
+            <label>目标偏移 X<input id="transition-x" type="number" step="0.1" /></label>
+            <label>目标偏移 Y<input id="transition-y" type="number" step="0.1" /></label>
+          </div>
+          <div class="row" style="margin-top: 6px">
+            <button id="preview-transition">预览衔接</button>
+            <button id="reset-transition">恢复默认</button>
+          </div>
+          <button id="stop-transition" hidden>返回单动画预览</button>
+          <div class="hint" id="transition-hint"></div>
+        </div>
+        <div>
           <div class="label">拖动对象</div>
           <div class="grid" id="modes">
             <button data-mode="dot">圆点</button>
