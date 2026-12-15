@@ -16,9 +16,11 @@ const options = {
 };
 
 const root = path.resolve(__dirname, '../..');
-const operatorDir = path.join(root, 'public/assets/operators/char_1015_aglna2');
-const manifest = JSON.parse(fs.readFileSync(path.join(operatorDir, 'pet.json'), 'utf8'));
-const model = manifest.models[options.form] || manifest.models.base;
+const operators = require('../operators.cjs').catalog(root);
+const selected = args[9] ? operators.find(op => op.id===args[9]) : operators[0];
+if (!selected) throw new Error('找不到指定的干员');
+const {dir: operatorDir,manifest} = selected;
+const model = manifest.models[options.form] || manifest.models.base || manifest.models.battle;
 const atlasPath = path.join(operatorDir, model.atlas);
 const skelPath = path.join(operatorDir, model.skel);
 

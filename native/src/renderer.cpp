@@ -1,5 +1,4 @@
 #include "renderer.h"
-
 #include <algorithm>
 #include <cstring>
 
@@ -44,8 +43,9 @@ float4 psMain(VSOutput input) : SV_TARGET {
 }
 )";
 
-using D3DCompileFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
-                                      LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+using D3DCompileFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*,
+                                      ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**,
+                                      ID3DBlob**);
 
 ID3DBlob* compileShader(const char* entry, const char* target) {
   static HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
@@ -58,8 +58,8 @@ ID3DBlob* compileShader(const char* entry, const char* target) {
   if (!compile) return nullptr;
   ID3DBlob* code = nullptr;
   ID3DBlob* errors = nullptr;
-  HRESULT hr = compile(kShaderSource, std::strlen(kShaderSource), "pet.hlsl", nullptr, nullptr, entry,
-                       target, 0, 0, &code, &errors);
+  HRESULT hr = compile(kShaderSource, std::strlen(kShaderSource), "pet.hlsl", nullptr, nullptr,
+                       entry, target, 0, 0, &code, &errors);
   if (FAILED(hr)) {
     if (errors) {
       OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
@@ -75,14 +75,14 @@ ID3DBlob* compileShader(const char* entry, const char* target) {
 
 namespace {
 
-const GUID kIID_IDXGIDevice = {0x54ec77fa, 0x1377, 0x44e6,
-                               {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
-const GUID kIID_IDXGIFactory2 = {0x50c83a1c, 0xe072, 0x4c48,
-                                 {0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0}};
-const GUID kIID_IDCompositionDevice = {0xc37ea93a, 0xe7aa, 0x450d,
-                                       {0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3}};
-const GUID kIID_ID3D11Texture2D = {0x6f15aaf2, 0xd208, 0x4e89,
-                                   {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
+const GUID kIID_IDXGIDevice = {
+    0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+const GUID kIID_IDXGIFactory2 = {
+    0x50c83a1c, 0xe072, 0x4c48, {0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0}};
+const GUID kIID_IDCompositionDevice = {
+    0xc37ea93a, 0xe7aa, 0x450d, {0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3}};
+const GUID kIID_ID3D11Texture2D = {
+    0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
 
 template <typename T>
 void releaseCom(T*& pointer) {
@@ -158,6 +158,8 @@ bool Renderer::createSwapChain() {
 }
 
 void Renderer::shutdown() {
+  constantsWidth_ = 0;
+  constantsHeight_ = 0;
   releaseCom(backBufferView_);
   releaseCom(backBuffer_);
   releaseCom(compositionVisual_);
@@ -175,8 +177,7 @@ void Renderer::shutdown() {
   if (additiveBlend_) additiveBlend_->Release();
   if (sampler_) sampler_->Release();
   if (rasterizer_) rasterizer_->Release();
-  if (indexBuffer_) indexBuffer_->Release();
-  if (vertexBuffer_) vertexBuffer_->Release();
+  releaseCom(stream_);
   if (constantBuffer_) constantBuffer_->Release();
   if (inputLayout_) inputLayout_->Release();
   if (pixelShader_) pixelShader_->Release();
@@ -187,8 +188,7 @@ void Renderer::shutdown() {
   additiveBlend_ = nullptr;
   sampler_ = nullptr;
   rasterizer_ = nullptr;
-  indexBuffer_ = nullptr;
-  vertexBuffer_ = nullptr;
+  constantsWidth_ = constantsHeight_ = 0;
   constantBuffer_ = nullptr;
   inputLayout_ = nullptr;
   pixelShader_ = nullptr;
@@ -219,17 +219,19 @@ bool Renderer::createShaders() {
     if (pixelCode) pixelCode->Release();
     return false;
   }
-  HRESULT hr = device_->CreateVertexShader(vertexCode->GetBufferPointer(), vertexCode->GetBufferSize(),
-                                           nullptr, &vertexShader_);
+  HRESULT hr = device_->CreateVertexShader(vertexCode->GetBufferPointer(),
+                                           vertexCode->GetBufferSize(), nullptr, &vertexShader_);
   if (SUCCEEDED(hr)) {
-    hr = device_->CreatePixelShader(pixelCode->GetBufferPointer(), pixelCode->GetBufferSize(), nullptr,
-                                    &pixelShader_);
+    hr = device_->CreatePixelShader(pixelCode->GetBufferPointer(), pixelCode->GetBufferSize(),
+                                    nullptr, &pixelShader_);
   }
   D3D11_INPUT_ELEMENT_DESC layout[] = {
-      {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, x), D3D11_INPUT_PER_VERTEX_DATA, 0},
-      {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, u), D3D11_INPUT_PER_VERTEX_DATA, 0},
-      {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, r), D3D11_INPUT_PER_VERTEX_DATA,
+      {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, x), D3D11_INPUT_PER_VERTEX_DATA,
        0},
+      {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, u), D3D11_INPUT_PER_VERTEX_DATA,
+       0},
+      {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, r),
+       D3D11_INPUT_PER_VERTEX_DATA, 0},
   };
   if (SUCCEEDED(hr)) {
     hr = device_->CreateInputLayout(layout, 3, vertexCode->GetBufferPointer(),
@@ -250,17 +252,12 @@ bool Renderer::createShaders() {
   maxIndices_ = 8192 * 6;
   buffer = {};
   buffer.Usage = D3D11_USAGE_DYNAMIC;
-  buffer.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+  buffer.BindFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
   buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-  buffer.ByteWidth = static_cast<UINT>(sizeof(Vertex) * maxVertices_);
-  if (FAILED(device_->CreateBuffer(&buffer, nullptr, &vertexBuffer_))) return false;
-
-  buffer = {};
-  buffer.Usage = D3D11_USAGE_DYNAMIC;
-  buffer.BindFlags = D3D11_BIND_INDEX_BUFFER;
-  buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-  buffer.ByteWidth = static_cast<UINT>(sizeof(unsigned short) * maxIndices_);
-  if (FAILED(device_->CreateBuffer(&buffer, nullptr, &indexBuffer_))) return false;
+  streamCapacity_ = sizeof(Vertex) * maxVertices_ + sizeof(unsigned short) * maxIndices_;
+  streamOffset_ = 0;
+  buffer.ByteWidth = streamCapacity_;
+  if (FAILED(device_->CreateBuffer(&buffer, nullptr, &stream_))) return false;
 
   return true;
 }
@@ -341,7 +338,9 @@ bool Renderer::resize(int width, int height) {
     if (FAILED(hr)) return false;
     return SUCCEEDED(device_->CreateRenderTargetView(backBuffer_, nullptr, &backBufferView_));
   }
-  if (width_ == width && height_ == height && targetTexture_) return true;
+  if (width_ == width && height_ == height && bitmapBits_ && targetView_ && readbackTexture_) {
+    return true;
+  }
   releaseTargets();
   width_ = width;
   height_ = height;
@@ -408,77 +407,120 @@ Texture2D* Renderer::createTexture(const unsigned char* rgba, int width, int hei
   }
   result->width = width;
   result->height = height;
+  std::lock_guard<std::mutex> guard(textureMutex_);
   textures_.push_back(result);
   return result;
 }
 
-void Renderer::begin() {
-  batch_.texture = nullptr;
-  batch_.blend = Blend::Normal;
+void Renderer::dropTexture(Texture2D* texture) {
+  std::lock_guard<std::mutex> guard(textureMutex_);
+  auto it = std::find(textures_.begin(), textures_.end(), texture);
+  if (it == textures_.end()) return;
+  releaseCom(texture->view);
+  releaseCom(texture->texture);
+  delete texture;
+  textures_.erase(it);
+}
+
+bool Renderer::begin() {
+  ID3D11RenderTargetView* view = windowed_ ? backBufferView_ : targetView_;
+  if (!view) return false;
+  if (width_ != constantsWidth_ || height_ != constantsHeight_) {
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context_->Map(constantBuffer_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+      return false;
+    const float values[4] = {static_cast<float>(width_), static_cast<float>(height_), 0.0f, 0.0f};
+    std::memcpy(mapped.pData, values, sizeof(values));
+    context_->Unmap(constantBuffer_, 0);
+    // This renderer exclusively owns the immediate context. Only the target changes per frame.
+    D3D11_VIEWPORT viewport{};
+    viewport.Width = static_cast<float>(width_);
+    viewport.Height = static_cast<float>(height_);
+    viewport.MinDepth = 0.0f;
+    viewport.MaxDepth = 1.0f;
+    context_->RSSetViewports(1, &viewport);
+    context_->RSSetState(rasterizer_);
+    context_->IASetInputLayout(inputLayout_);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(vertexShader_, nullptr, 0);
+    context_->PSSetShader(pixelShader_, nullptr, 0);
+    context_->PSSetSamplers(0, 1, &sampler_);
+    context_->VSSetConstantBuffers(0, 1, &constantBuffer_);
+    constantsWidth_ = width_;
+    constantsHeight_ = height_;
+  }
+  batch_.ranges.clear();
   batch_.vertices.clear();
   batch_.indices.clear();
   const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  ID3D11RenderTargetView* view = windowed_ ? backBufferView_ : targetView_;
   context_->OMSetRenderTargets(1, &view, nullptr);
   context_->ClearRenderTargetView(view, clear);
-  D3D11_VIEWPORT viewport{};
-  viewport.Width = static_cast<float>(width_);
-  viewport.Height = static_cast<float>(height_);
-  viewport.MinDepth = 0.0f;
-  viewport.MaxDepth = 1.0f;
-  context_->RSSetViewports(1, &viewport);
-  context_->RSSetState(rasterizer_);
-  context_->IASetInputLayout(inputLayout_);
-  context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  context_->VSSetShader(vertexShader_, nullptr, 0);
-  context_->PSSetShader(pixelShader_, nullptr, 0);
-  context_->PSSetSamplers(0, 1, &sampler_);
-  D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (SUCCEEDED(context_->Map(constantBuffer_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-    float values[4] = {static_cast<float>(width_), static_cast<float>(height_), 0.0f, 0.0f};
-    std::memcpy(mapped.pData, values, sizeof(values));
-    context_->Unmap(constantBuffer_, 0);
-  }
-  context_->VSSetConstantBuffers(0, 1, &constantBuffer_);
+  return true;
 }
 
 void Renderer::flush() {
-  if (batch_.vertices.empty() || !batch_.texture) return;
+  if (batch_.vertices.empty() || batch_.ranges.empty()) return;
   if (static_cast<int>(batch_.vertices.size()) > maxVertices_ ||
       static_cast<int>(batch_.indices.size()) > maxIndices_) {
     batch_.vertices.clear();
     batch_.indices.clear();
     return;
   }
+  // Append to unused bytes until the next batch would wrap. DISCARD lets the
+  // driver retire old storage without waiting for draws still using that data.
+  const UINT vertexBytes = UINT(batch_.vertices.size() * sizeof(Vertex));
+  const UINT indexBytes = UINT(batch_.indices.size() * sizeof(unsigned short));
+  const UINT bytes = vertexBytes + indexBytes;
+  if (streamOffset_ + bytes > streamCapacity_) streamOffset_ = 0;
+  const auto mode = streamOffset_ ? D3D11_MAP_WRITE_NO_OVERWRITE : D3D11_MAP_WRITE_DISCARD;
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(vertexBuffer_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
-  std::memcpy(mapped.pData, batch_.vertices.data(), batch_.vertices.size() * sizeof(Vertex));
-  context_->Unmap(vertexBuffer_, 0);
-  if (FAILED(context_->Map(indexBuffer_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
-  std::memcpy(mapped.pData, batch_.indices.data(), batch_.indices.size() * sizeof(unsigned short));
-  context_->Unmap(indexBuffer_, 0);
+  if (FAILED(context_->Map(stream_, 0, mode, 0, &mapped))) return;
+  auto* dst = static_cast<unsigned char*>(mapped.pData) + streamOffset_;
+  std::memcpy(dst, batch_.vertices.data(), vertexBytes);
+  std::memcpy(dst + vertexBytes, batch_.indices.data(), indexBytes);
+  context_->Unmap(stream_, 0);
 
   UINT stride = sizeof(Vertex);
-  UINT offset = 0;
-  context_->IASetVertexBuffers(0, 1, &vertexBuffer_, &stride, &offset);
-  context_->IASetIndexBuffer(indexBuffer_, DXGI_FORMAT_R16_UINT, 0);
-  context_->PSSetShaderResources(0, 1, &batch_.texture->view);
-  ID3D11BlendState* blend = batch_.blend == Blend::Additive ? additiveBlend_ : normalBlend_;
-  float factor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-  context_->OMSetBlendState(blend, factor, 0xFFFFFFFF);
-  context_->DrawIndexed(static_cast<UINT>(batch_.indices.size()), 0, 0);
+  context_->IASetVertexBuffers(0, 1, &stream_, &stride, &streamOffset_);
+  context_->IASetIndexBuffer(stream_, DXGI_FORMAT_R16_UINT, streamOffset_ + vertexBytes);
+  streamOffset_ += (bytes + 15u) & ~15u;
+  // One upload for all contiguous draw ranges, preserving Spine order and blending.
+  ID3D11BlendState* previous = nullptr;
+  const Texture2D* texture = nullptr;
+  for (const auto& range : batch_.ranges) {
+    if (texture != range.texture) {
+      texture = range.texture;
+      context_->PSSetShaderResources(0, 1, &texture->view);
+    }
+    auto* blend = range.blend == Blend::Additive ? additiveBlend_ : normalBlend_;
+    if (blend != previous) {
+      context_->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
+      previous = blend;
+    }
+    context_->DrawIndexed(range.count, range.first, 0);
+  }
+  batch_.ranges.clear();
   batch_.vertices.clear();
   batch_.indices.clear();
 }
 
 void Renderer::draw(const Texture2D* texture, Blend blend, const Vertex* vertices, int vertexCount,
                     const unsigned short* indices, int indexCount) {
-  if (!texture || vertexCount <= 0 || indexCount <= 0) return;
-  if (batch_.texture != texture || batch_.blend != blend) {
+  if (!texture || vertexCount <= 0 || indexCount <= 0 || vertexCount > maxVertices_ ||
+      indexCount > maxIndices_)
+    return;
+  if (batch_.vertices.size() + vertexCount > static_cast<size_t>(maxVertices_) ||
+      batch_.indices.size() + indexCount > static_cast<size_t>(maxIndices_)) {
     flush();
-    batch_.texture = texture;
-    batch_.blend = blend;
+    // A failed GPU upload must not carry the old vertices into the next batch.
+    batch_.vertices.clear();
+    batch_.indices.clear();
+    batch_.ranges.clear();
   }
+  auto& ranges = batch_.ranges;
+  if (ranges.empty() || ranges.back().texture != texture || ranges.back().blend != blend)
+    ranges.push_back({texture, blend, UINT(batch_.indices.size()), 0});
+  ranges.back().count += UINT(indexCount);
   unsigned short base = static_cast<unsigned short>(batch_.vertices.size());
   batch_.vertices.insert(batch_.vertices.end(), vertices, vertices + vertexCount);
   for (int i = 0; i < indexCount; ++i) {
@@ -491,14 +533,14 @@ void Renderer::drawQuad(const Texture2D* texture, Blend blend, const Vertex quad
   draw(texture, blend, quad, 4, indices, 6);
 }
 
-void Renderer::end() {
+bool Renderer::end() {
   flush();
   context_->OMSetRenderTargets(0, nullptr, nullptr);
-  if (windowed_) return;
-  if (!readbackTexture_ || !bitmapBits_) return;
+  if (windowed_) return true;
+  if (!readbackTexture_ || !bitmapBits_) return false;
   context_->CopyResource(readbackTexture_, targetTexture_);
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(readbackTexture_, 0, D3D11_MAP_READ, 0, &mapped))) return;
+  if (FAILED(context_->Map(readbackTexture_, 0, D3D11_MAP_READ, 0, &mapped))) return false;
   const auto* source = static_cast<const unsigned char*>(mapped.pData);
   auto* destination = static_cast<unsigned char*>(bitmapBits_);
   for (int y = 0; y < height_; ++y) {
@@ -506,6 +548,7 @@ void Renderer::end() {
                 source + static_cast<size_t>(y) * mapped.RowPitch, static_cast<size_t>(width_) * 4);
   }
   context_->Unmap(readbackTexture_, 0);
+  return true;
 }
 
 bool Renderer::present(HWND window, int x, int y) {

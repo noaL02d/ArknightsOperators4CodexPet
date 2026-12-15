@@ -5,30 +5,37 @@
 #include <timeapi.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <functional>
+#include <future>
+#include <memory>
 #include <mutex>
+#include <system_error>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "codex_ui.h"
+#include "config.h"
 #include "image.h"
 #include "json.h"
 #include "log.h"
 #include "renderer.h"
 #include "card_window.h"
 #include "session.h"
+#include "presentation.h"
+#include <chrono>
 #include "spine_player.h"
 
 namespace {
 
-constexpr int kTimerFrame = 1;
+constexpr int kLoadTimer = 4;
 constexpr int kTimerWatch = 2;
-constexpr int kTimerSession = 3;
+constexpr int kTimerLayout = 3;
+constexpr UINT kSessionsChanged = WM_APP + 30;
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kUiSubmitDone = WM_APP + 25;
 constexpr UINT kTrayId = 1;
@@ -59,17 +66,29 @@ enum MenuCommand : UINT {
   kCmdToggleTop,
   kCmdToggleAutostart,
   kCmdQuit,
+  kCmdRefresh,
+  kCmdFolder,
+  kOperatorStart = 1000,
 };
 
-struct Config {
-  Form form = Form::Base;
-  BaseState baseState = BaseState::Stand;
-  BattleState battleState = BattleState::Default;
-  float scale = kDefaultScale;
-  int x = INT_MIN;
-  int y = INT_MIN;
-  bool alwaysOnTop = true;
-  bool autostart = true;
+struct UiSubmission {
+  HWND window = nullptr;
+  std::string threadId;
+  std::string itemId;
+  bool isPlan = false;
+  std::mutex mutex;
+  CodexUiResult result;
+  bool finished = false;
+};
+
+struct Character {
+  OperatorManifest manifest;
+  SpinePlayer player;
+  PetStateMachine stateMachine;
+  void reset(const Config& config) {
+    stateMachine.caps = manifest.caps;
+    stateMachine.reset(config.form, config.baseState, config.battleState);
+  }
 };
 
 struct App {
@@ -79,26 +98,28 @@ struct App {
   HICON icon = nullptr;
   HICON smallIcon = nullptr;
   Renderer renderer;
-  SpinePlayer player;
-  SessionMonitor monitor;
+  std::unique_ptr<Character> pet = std::make_unique<Character>();
+  std::vector<OperatorInfo> operators;
+  std::future<std::unique_ptr<Character>> loading;
+  SessionWatcher sessionWatcher;
+  SessionView sessions;
   CardWindow card;
   Texture2D* dotTexture = nullptr;
   POINT dotPosition{};
+  RECT badge{};
   bool dotVisible = false;
-  uint64_t cardRevision = 0;
-  bool cardDismissed = false;
-  std::string lastAutoPendingCall;
-  std::atomic_bool uiSubmitActive{false};
-  std::thread uiSubmitThread;
-  std::mutex uiResultMutex;
-  CodexUiResult uiResult;
-  bool uiResultReady = false;
-  std::string uiSubmitThreadId;
-  std::string uiSubmitCallId;
-  bool uiSubmitIsPlan = false;
-  PetStateMachine stateMachine;
-  OperatorManifest manifest;
+  NotificationController notifications;
+  int64_t startedAt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  bool notifyOnShow = false;
+  int cardSide = -1;
+  Texture2D* numberTexture = nullptr;
+  int number = 0;
+  std::shared_ptr<UiSubmission> submission;
+
   Config config;
+  LayoutStore layouts;
   std::wstring assetRoot;
   std::wstring configPath;
   std::wstring exePath;
@@ -106,7 +127,6 @@ struct App {
   bool userHidden = false;
   bool dragging = false;
   bool dragMoved = false;
-  bool dragPlanStarted = false;
   DragMode dragMode = DragMode::None;
   POINT dragCursorStart{};
   POINT dragWindowStart{};
@@ -127,157 +147,19 @@ std::string g_slotFilter;
 bool g_reverseOrder = false;
 double nowMilliseconds();
 
-std::wstring moduleDirectory() {
-  wchar_t buffer[MAX_PATH * 4];
-  DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH * 4);
-  std::wstring path(buffer, length);
-  size_t slash = path.find_last_of(L"\\/");
-  return slash == std::wstring::npos ? path : path.substr(0, slash);
-}
-
-bool fileExists(const std::wstring& path) {
-  DWORD attributes = GetFileAttributesW(path.c_str());
-  return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
-}
-
-std::wstring environmentPath(const wchar_t* name) {
-  wchar_t buffer[MAX_PATH * 4];
-  DWORD length = GetEnvironmentVariableW(name, buffer, MAX_PATH * 4);
-  return length ? std::wstring(buffer, length) : std::wstring();
-}
-
-std::wstring findAssetRoot() {
-  std::wstring base = moduleDirectory();
-  std::vector<std::wstring> candidates = {
-      base + L"\\assets",
-      base + L"\\..\\public\\assets",
-      base + L"\\..\\..\\public\\assets",
-  };
-  wchar_t cwd[MAX_PATH * 4];
-  DWORD length = GetCurrentDirectoryW(MAX_PATH * 4, cwd);
-  if (length) candidates.push_back(std::wstring(cwd, length) + L"\\public\\assets");
-  for (const std::wstring& candidate : candidates) {
-    wchar_t full[MAX_PATH * 4];
-    DWORD size = GetFullPathNameW(candidate.c_str(), MAX_PATH * 4, full, nullptr);
-    if (!size || size >= MAX_PATH * 4) continue;
-    std::wstring resolved(full, size);
-    if (fileExists(resolved + L"\\operators\\char_1015_aglna2\\pet.json")) return resolved;
-  }
-  return base + L"\\assets";
-}
-
-std::wstring configDirectory() {
-  std::wstring appData = environmentPath(L"APPDATA");
-  if (appData.empty()) appData = moduleDirectory();
-  std::wstring dir = appData + L"\\ArknightsOperators4CodexPet";
-  CreateDirectoryW(dir.c_str(), nullptr);
-  return dir;
-}
-
-PetLayout parseLayout(const mini::Json& root) {
-  PetLayout layout;
-  const mini::Json* transitions = root.find("transitions");
-  if (transitions && transitions->type == mini::Json::Type::Object) {
-    for (const auto& entry : transitions->fields) {
-      if (entry.second.type != mini::Json::Type::Object) continue;
-      const auto preset = g_app.manifest.transitions.find(entry.first);
-      const auto defaults = preset == g_app.manifest.transitions.end() ? LayoutTransition{} : preset->second;
-      layout.transitions.emplace(entry.first, parseLayoutTransition(entry.second, defaults));
-    }
-  }
-  const mini::Json* states = root.find("states");
-  if (!states || states->type != mini::Json::Type::Object) return layout;
-  auto readPoint = [](const mini::Json* point, float& x, float& y) {
-    if (!point || point->type != mini::Json::Type::Object) return false;
-    const mini::Json* px = point->find("x");
-    const mini::Json* py = point->find("y");
-    if (!px || !py) return false;
-    x = static_cast<float>(px->asNumber(0));
-    y = static_cast<float>(py->asNumber(0));
-    return true;
-  };
-  for (const auto& entry : states->fields) {
-    if (entry.second.type != mini::Json::Type::Object) continue;
-    LayoutState state;
-    state.hasDot = readPoint(entry.second.find("dot"), state.dotX, state.dotY);
-    state.hasCard = readPoint(entry.second.find("card"), state.cardX, state.cardY);
-    readPoint(entry.second.find("body"), state.bodyX, state.bodyY);
-    layout.states[entry.first] = state;
-  }
-  return layout;
-}
-
-void refreshLayout() {
-  static const std::wstring userPath = configDirectory() + L"\\layout.json";
-  static const std::wstring localPath = moduleDirectory() + L"\\layout.json";
-  static std::string applied;
-  const std::wstring& path = fileExists(userPath) ? userPath : localPath;
-  if (!fileExists(path)) {
-    if (!applied.empty()) {
-      g_app.player.setLayout({});
-      applied.clear();
-    }
-    return;
-  }
-  std::string text;
-  if (!readFileText(path, text) || text == applied) return;
-  mini::Json root;
-  if (!mini::parseJson(text, root) || root.type != mini::Json::Type::Object) return;
-  g_app.player.setLayout(parseLayout(root));
-  applied = std::move(text);
-}
-
-void loadConfig(Config& config) {
-  std::string text;
-  if (!readFileText(g_app.configPath, text)) return;
-  mini::Json root;
-  if (!mini::parseJson(text, root)) return;
-  if (const mini::Json* form = root.find("form")) {
-    config.form = form->asText("base") == "battle" ? Form::Battle : Form::Base;
-  }
-  if (const mini::Json* base = root.find("baseState")) {
-    std::string value = base->asText("stand");
-    config.baseState = value == "sit" ? BaseState::Sit : (value == "lie" ? BaseState::Lie : BaseState::Stand);
-  }
-  if (const mini::Json* battle = root.find("battleState")) {
-    std::string value = battle->asText("default");
-    config.battleState = value == "skill1"   ? BattleState::Skill1
-                         : value == "skill2" ? BattleState::Skill2
-                         : value == "skill3" ? BattleState::Skill3
-                                             : BattleState::Default;
-  }
-  if (const mini::Json* scale = root.find("scale")) config.scale = static_cast<float>(scale->asNumber(kDefaultScale));
-  if (const mini::Json* x = root.find("x")) config.x = static_cast<int>(x->asNumber(INT_MIN));
-  if (const mini::Json* y = root.find("y")) config.y = static_cast<int>(y->asNumber(INT_MIN));
-  if (const mini::Json* top = root.find("alwaysOnTop")) config.alwaysOnTop = top->asBool(true);
-  if (const mini::Json* autostart = root.find("autostart")) config.autostart = autostart->asBool(true);
+void refreshLayout(bool force = false) {
+  if (auto layout = g_app.layouts.read(g_app.pet->manifest, force))
+    g_app.pet->player.setLayout(std::move(*layout));
 }
 
 void saveConfig() {
-  const char* form = g_app.config.form == Form::Battle ? "battle" : "base";
-  const char* baseState = g_app.config.baseState == BaseState::Sit
-                              ? "sit"
-                              : (g_app.config.baseState == BaseState::Lie ? "lie" : "stand");
-  const char* battleState = g_app.config.battleState == BattleState::Skill1
-                                ? "skill1"
-                                : (g_app.config.battleState == BattleState::Skill2
-                                       ? "skill2"
-                                       : (g_app.config.battleState == BattleState::Skill3 ? "skill3"
-                                                                                          : "default"));
-  char buffer[512];
-  snprintf(buffer, sizeof(buffer),
-           "{\n  \"form\": \"%s\",\n  \"baseState\": \"%s\",\n  \"battleState\": \"%s\",\n"
-           "  \"scale\": %.3f,\n  \"x\": %d,\n  \"y\": %d,\n  \"alwaysOnTop\": %s,\n"
-           "  \"autostart\": %s\n}\n",
-           form, baseState, battleState, g_app.config.scale, g_app.config.x, g_app.config.y,
-           g_app.config.alwaysOnTop ? "true" : "false", g_app.config.autostart ? "true" : "false");
-  std::vector<unsigned char> bytes(buffer, buffer + strlen(buffer));
-  HANDLE file = CreateFileW(g_app.configPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return;
-  DWORD written = 0;
-  WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
-  CloseHandle(file);
+  auto& config = g_app.config;
+  const auto& pet = *g_app.pet;
+  config.form = pet.stateMachine.form;
+  config.baseState = pet.stateMachine.baseState;
+  config.battleState = pet.stateMachine.battleState;
+  config.operatorId = pet.manifest.id;
+  persistConfig(config, g_app.configPath);
 }
 
 bool isCodexRunning() {
@@ -317,7 +199,7 @@ void setAutostart(bool enabled) {
 
 int scaledWidth(float scale) {
   float height = kBaseHeight * scale;
-  float ratio = g_app.manifest.referenceWidth / g_app.manifest.referenceHeight;
+  float ratio = g_app.pet->manifest.referenceWidth / g_app.pet->manifest.referenceHeight;
   return static_cast<int>(std::lround(height * ratio * g_app.dpiScale));
 }
 
@@ -325,11 +207,12 @@ int scaledHeight(float scale) {
   return static_cast<int>(std::lround(kBaseHeight * scale * g_app.dpiScale));
 }
 
-void applyViewportSize() {
+bool applyViewportSize() {
   int width = scaledWidth(g_app.config.scale);
   int height = scaledHeight(g_app.config.scale);
-  g_app.renderer.resize(width, height);
-  g_app.player.setViewport(g_app.renderer.width(), g_app.renderer.height(), g_app.dpiScale);
+  if (!g_app.renderer.resize(width, height)) return false;
+  g_app.pet->player.setViewport(g_app.renderer.width(), g_app.renderer.height(), g_app.dpiScale);
+  return true;
 }
 
 void clampPosition(POINT& position, int width, int height) {
@@ -354,8 +237,8 @@ void moveWindowTo(POINT position) {
   int height = scaledHeight(g_app.config.scale);
   clampPosition(position, width, height);
   g_app.windowPosition = position;
-  SetWindowPos(g_app.window, HWND_TOPMOST, position.x, position.y, width, height,
-               SWP_NOACTIVATE | SWP_NOSIZE);
+  SetWindowPos(g_app.window, nullptr, position.x, position.y, 0, 0,
+               SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
 }
 
 Texture2D* createDotTexture(Renderer& renderer) {
@@ -368,11 +251,11 @@ Texture2D* createDotTexture(Renderer& renderer) {
       float dy = (static_cast<float>(y) + 0.5f) - half;
       float d = std::sqrt(dx * dx + dy * dy) / half / 0.62f;
       float core = std::clamp((1.0f - d) / 0.10f, 0.0f, 1.0f);
-      float ring = std::clamp((d - 1.0f) / 0.08f, 0.0f, 1.0f) *
-                   std::clamp((1.42f - d) / 0.22f, 0.0f, 1.0f);
-      float alpha = std::max(core, ring * 0.45f);
+      float ring =
+          std::clamp((d - 1.0f) / 0.08f, 0.0f, 1.0f) * std::clamp((1.42f - d) / 0.22f, 0.0f, 1.0f);
+      float alpha = std::max(core, ring * 0.90f);
       float shade = core;
-      float value = 255.0f * shade + 26.0f * (1.0f - shade);
+      float value = 255.0f * shade + 20.0f * ring;
       auto* out = &rgba[(static_cast<size_t>(y) * size + x) * 4];
       out[0] = static_cast<unsigned char>(std::clamp(value, 0.0f, 255.0f));
       out[1] = out[0];
@@ -383,39 +266,60 @@ Texture2D* createDotTexture(Renderer& renderer) {
   return renderer.createTexture(rgba.data(), size, size);
 }
 
+Texture2D* numberTexture(int number) {
+  // Small high-contrast 3x5 digits in a dark badge.
+  static const unsigned digits[] = {31599, 11415, 29671, 29647, 23497,
+                                    31183, 31215, 29257, 31727, 31695};
+  constexpr int size = 36;
+  std::vector<unsigned char> pixels(size * size * 4);
+  for (int y = 0; y < size; ++y)
+    for (int x = 0; x < size; ++x) {
+      if ((x - 18) * (x - 18) + (y - 18) * (y - 18) > 17 * 17) continue;
+      int col = (x - 4) / 4, row = (y - 8) / 4;
+      bool white = false;
+      if (y >= 8 && row < 5) {
+        if (number < 10) col -= 2;
+        if (col >= 0 && col < 7 && col != 3) {
+          int d = number < 10 ? number : col < 3 ? number / 10 : number % 10;
+          white = digits[d] & (1u << (14 - row * 3 - col % 4));
+        }
+      }
+      auto* v = &pixels[(y * size + x) * 4];
+      v[0] = v[1] = v[2] = white ? 255 : 26;
+      v[3] = 255;
+    }
+  return g_app.renderer.createTexture(pixels.data(), size, size);
+}
+
 void drawDot() {
   float x = 0.0f;
   float y = 0.0f;
-  g_app.dotVisible = g_app.player.dotScreenPosition(x, y);
+  g_app.dotVisible = g_app.pet->player.dotScreenPosition(x, y);
   if (!g_app.dotVisible || !g_app.dotTexture) return;
   g_app.dotPosition = {static_cast<LONG>(std::lround(x)), static_cast<LONG>(std::lround(y))};
-  {
-    static float lastX = -1.0f;
-    static float lastY = -1.0f;
-    if (std::fabs(x - lastX) > 2.0f || std::fabs(y - lastY) > 2.0f) {
-      PETLOG("pet: dot at %.0f,%.0f\n", x, y);
-      lastX = x;
-      lastY = y;
-    }
-  }
   float size = 19.0f * g_app.dpiScale;
   float r = 0.55f;
   float g = 0.58f;
   float b = 0.65f;
   float a = 0.9f;
-  if (g_app.monitor.hasWaiting()) {
+  if (g_app.sessions.hasWaiting) {
     r = 1.0f;
     g = 0.78f;
     b = 0.34f;
     float t = static_cast<float>(nowMilliseconds() / 1000.0);
     a = 0.82f + 0.18f * (0.5f + 0.5f * std::sin(t * 3.8f));
-  } else if (g_app.monitor.hasRunning()) {
+  } else if (g_app.sessions.hasFailed) {
+    r = 1;
+    g = .29f;
+    b = .26f;
+    a = 1;
+  } else if (g_app.sessions.hasRunning) {
     r = 0.35f;
     g = 0.65f;
     b = 1.0f;
     float t = static_cast<float>(nowMilliseconds() / 1000.0);
     a = 0.72f + 0.28f * (0.5f + 0.5f * std::sin(t * 4.5f));
-  } else if (g_app.monitor.hasUnread()) {
+  } else if (g_app.sessions.hasUnread) {
     r = 0.43f;
     g = 0.91f;
     b = 0.66f;
@@ -430,11 +334,28 @@ void drawDot() {
       {left, top + size, 0.0f, 1.0f, r, g, b, a},
   };
   g_app.renderer.drawQuad(g_app.dotTexture, Blend::Normal, quad);
+  g_app.badge = {};
+  int number = g_app.sessions.attentionCount;
+  if (number > 1) {
+    if (number != g_app.number) {
+      g_app.renderer.dropTexture(g_app.numberTexture);
+      g_app.numberTexture = numberTexture(number);
+      g_app.number = number;
+    }
+    float d = 14 * g_app.dpiScale;
+    float l = x + (x + d < g_app.renderer.width() ? 0 : -d), t = y >= d ? y - d : y;
+    g_app.badge = {LONG(l), LONG(t), LONG(l + d), LONG(t + d)};
+    Vertex badge[] = {{l, t, 0, 0, 1, 1, 1, 1},
+                      {l + d, t, 1, 0, 1, 1, 1, 1},
+                      {l + d, t + d, 1, 1, 1, 1, 1, 1},
+                      {l, t + d, 0, 1, 1, 1, 1, 1}};
+    if (g_app.numberTexture) g_app.renderer.drawQuad(g_app.numberTexture, Blend::Normal, badge);
+  }
 }
 
 void renderFrame() {
-  g_app.renderer.begin();
-  g_app.player.render(g_app.renderer);
+  if (!g_app.renderer.begin()) return;
+  g_app.pet->player.render(g_app.renderer);
   drawDot();
   g_app.renderer.end();
   g_app.renderer.present(g_app.window, g_app.windowPosition.x, g_app.windowPosition.y);
@@ -451,7 +372,7 @@ bool computeCardPosition(int& x, int& y) {
   if (width <= 0 || height <= 0) return false;
   float centerClient = 0.0f;
   float lineClient = 0.0f;
-  if (!g_app.player.cardAnchor(centerClient, lineClient)) return false;
+  if (!g_app.pet->player.cardAnchor(centerClient, lineClient)) return false;
   POINT anchor{g_app.windowPosition.x + static_cast<LONG>(std::lround(centerClient)),
                g_app.windowPosition.y + static_cast<LONG>(std::lround(lineClient))};
   x = anchor.x - width / 2;
@@ -462,13 +383,12 @@ bool computeCardPosition(int& x, int& y) {
   if (GetMonitorInfoW(monitor, &info)) {
     RECT pet{};
     GetWindowRect(g_app.window, &pet);
-    if (y < info.rcWork.top + 8) {
-      y = pet.bottom + static_cast<int>(std::lround(4 * g_app.dpiScale));
-    }
-    x = std::clamp(x, static_cast<int>(info.rcWork.left) + 8,
-                   static_cast<int>(info.rcWork.right) - width - 8);
-    y = std::clamp(y, static_cast<int>(info.rcWork.top) + 8,
-                   static_cast<int>(info.rcWork.bottom) - height - 8);
+    int inset = int(std::lround(8 * g_app.dpiScale));
+    InflateRect(&info.rcWork, -inset, -inset);
+    auto point = placeCard(info.rcWork, pet, anchor, width, height,
+                           LONG(std::lround(12 * g_app.dpiScale)), g_app.cardSide);
+    x = point.x;
+    y = point.y;
   }
   return true;
 }
@@ -482,7 +402,7 @@ void positionCardWindow() {
 }
 
 void followCard() {
-  if (!g_app.card.visible()) return;
+  if (!g_app.card.visible() || (!g_app.dragging && g_app.card.interacting())) return;
   int targetX = 0;
   int targetY = 0;
   if (!computeCardPosition(targetX, targetY)) return;
@@ -493,90 +413,97 @@ void followCard() {
   }
 }
 
-void syncCard(bool force) {
-  const auto& messages = g_app.monitor.visible();
-  const auto& pending = g_app.monitor.pending();
-  const auto& plans = g_app.monitor.plans();
+void syncCard() {
+  const auto& messages = g_app.sessions.visible;
+  const auto& pending = g_app.sessions.pending;
+  const auto& plans = g_app.sessions.plans;
   const bool canShow = !g_app.userHidden && g_app.codexRunning;
   if (messages.empty() && pending.empty() && plans.empty()) {
     if (g_app.card.visible()) g_app.card.hide();
-    g_app.cardDismissed = false;
-    g_app.lastAutoPendingCall.clear();
+    g_app.notifyOnShow = false;
     return;
   }
-  if (!force && g_app.monitor.revision() == g_app.cardRevision) return;
-  g_app.cardRevision = g_app.monitor.revision();
-  PETLOG("pet: sessions=%zu pending=%zu\n", messages.size(), pending.size());
-  for (const SessionMessage& message : messages) {
-    const char* status = message.status == SessionStatus::Waiting
-                             ? "waiting"
-                             : (message.status == SessionStatus::Running ? "running" : "done");
-    PETLOG("  %s %s %lld\n", status, message.threadId.c_str(),
-           static_cast<long long>(message.sortTime()));
+  bool important = g_app.notifications.update(g_app.sessions, g_app.startedAt);
+  if (!canShow) {
+    g_app.notifyOnShow |= important;
+    return;
   }
-
-  bool openView = false;
-  if (!pending.empty()) {
-    const std::string& firstCall = pending.front().callId;
-    if (firstCall != g_app.lastAutoPendingCall) {
-      g_app.lastAutoPendingCall = firstCall;
-      g_app.cardDismissed = false;
-      openView = true;
-    }
-    g_app.card.setPending(pending, g_app.dpiScale, openView);
-    if (canShow && (openView || (!g_app.cardDismissed && !g_app.card.visible()))) {
-      positionCardWindow();
-    }
-  } else if (!plans.empty()) {
-    const PendingPlan& plan = plans.front();
-    const std::string key = "plan:" + plan.planId;
-    if (key != g_app.lastAutoPendingCall) {
-      g_app.lastAutoPendingCall = key;
-      g_app.cardDismissed = false;
-      openView = true;
-    }
-    g_app.card.setPlan(plan, g_app.dpiScale);
-    if (canShow && (openView || (!g_app.cardDismissed && !g_app.card.visible()))) {
-      positionCardWindow();
-    }
-  } else {
-    g_app.lastAutoPendingCall.clear();
+  important |= g_app.notifyOnShow;
+  g_app.notifyOnShow = false;
+  if (!important && !g_app.card.visible()) return;
+  bool keepList = g_app.card.visible() && g_app.card.showingList() && !important;
+  // A completion from another thread must not reopen an old plan.
+  const bool latestPlan =
+      !plans.empty() && std::none_of(messages.begin(), messages.end(), [&](const auto& m) {
+        return (m.status == SessionStatus::Done || m.status == SessionStatus::Failed) &&
+               m.completedAt > plans.front().completedAt;
+      });
+  if (!pending.empty() && !keepList &&
+      !(g_app.card.currentPlan() && !plans.empty() && g_app.card.interacting())) {
+    g_app.card.setPending(pending, g_app.dpiScale, true);
+  } else if (!plans.empty() && !keepList &&
+             (latestPlan || (g_app.card.currentPlan() && g_app.card.interacting()))) {
+    auto selected = plans.begin();
+    if (auto current = g_app.card.currentPlan(); current && g_app.card.interacting())
+      for (auto it = plans.begin(); it != plans.end(); ++it)
+        if (it->planId == current->planId && it->threadId == current->threadId) selected = it;
+    g_app.card.setPlan(*selected, g_app.dpiScale);
+  } else
     g_app.card.setMessages(messages, g_app.dpiScale);
-    if (canShow && !g_app.cardDismissed && g_app.card.visible()) positionCardWindow();
-  }
+  if (!g_app.card.visible() || !g_app.card.interacting()) positionCardWindow();
 }
 
 void toggleCard() {
   if (g_app.card.visible()) {
     g_app.card.hide();
-    g_app.cardDismissed = true;
     return;
   }
-  const auto& pending = g_app.monitor.pending();
+  const auto& pending = g_app.sessions.pending;
   if (!pending.empty()) {
-    g_app.cardDismissed = false;
     g_app.card.setPending(pending, g_app.dpiScale, true);
     positionCardWindow();
     return;
   }
-  if (!g_app.monitor.plans().empty()) {
-    g_app.cardDismissed = false;
-    g_app.card.setPlan(g_app.monitor.plans().front(), g_app.dpiScale);
+  if (!g_app.sessions.plans.empty() && g_app.sessions.visible.size() == 1) {
+    g_app.card.setPlan(g_app.sessions.plans.front(), g_app.dpiScale);
     positionCardWindow();
     return;
   }
-  if (g_app.monitor.visible().empty()) return;
-  g_app.cardDismissed = false;
-  g_app.card.setMessages(g_app.monitor.visible(), g_app.dpiScale);
+
+  g_app.card.setMessages(g_app.sessions.visible, g_app.dpiScale);
   positionCardWindow();
 }
 
 int pendingIndexForThread(const std::string& threadId) {
-  const auto& pending = g_app.card.pending();
+  const auto& pending = g_app.sessions.pending;
   for (size_t i = 0; i < pending.size(); ++i) {
     if (pending[i].threadId == threadId) return static_cast<int>(i);
   }
   return -1;
+}
+
+void startUiSubmission(const std::string& threadId, const std::string& itemId, bool isPlan,
+                       std::function<void(CodexUiResult&)> submit) {
+  auto submission = std::make_shared<UiSubmission>();
+  submission->window = g_app.window;
+  submission->threadId = threadId;
+  submission->itemId = itemId;
+  submission->isPlan = isPlan;
+  try {
+    std::thread([submission, submit = std::move(submit)] {
+      CodexUiResult result;
+      submit(result);
+      std::lock_guard<std::mutex> lock(submission->mutex);
+      submission->result = std::move(result);
+      submission->finished = true;
+      if (submission->window) PostMessageW(submission->window, kUiSubmitDone, 0, 0);
+    }).detach();
+  } catch (const std::system_error&) {
+    g_app.card.setSubmissionResult(false, L"无法启动提交，请打开 Codex 确认");
+    return;
+  }
+  g_app.submission = std::move(submission);
+  g_app.card.setSubmitting(true);
 }
 
 void startQuestionSubmission() {
@@ -585,7 +512,7 @@ void startQuestionSubmission() {
     g_app.card.setSubmissionResult(false, L"没有待回答的问题");
     return;
   }
-  if (g_app.uiSubmitActive.load()) {
+  if (g_app.submission) {
     g_app.card.setSubmissionResult(false, L"已有提交正在处理");
     return;
   }
@@ -600,35 +527,16 @@ void startQuestionSubmission() {
       return;
     }
   }
-  if (g_app.uiSubmitThread.joinable()) g_app.uiSubmitThread.join();
-  {
-    std::lock_guard<std::mutex> lock(g_app.uiResultMutex);
-    g_app.uiResultReady = false;
-    g_app.uiResult = {};
-  }
-  PendingRequest requestCopy = *request;
-  g_app.uiSubmitThreadId = requestCopy.threadId;
-  g_app.uiSubmitCallId = requestCopy.callId;
-  g_app.uiSubmitIsPlan = false;
-  g_app.uiSubmitActive = true;
-  g_app.card.setSubmitting(true);
-  g_app.uiSubmitThread = std::thread([requestCopy, answers] {
-    CodexUiResult result;
-    codexUiSubmit(requestCopy, answers, result);
-    {
-      std::lock_guard<std::mutex> lock(g_app.uiResultMutex);
-      g_app.uiResult = result;
-      g_app.uiResultReady = true;
-    }
-    g_app.uiSubmitActive = false;
-    if (g_app.window) PostMessageW(g_app.window, kUiSubmitDone, 0, 0);
-  });
+  startUiSubmission(request->threadId, request->callId, false,
+                    [request = *request, answers = std::move(answers)](CodexUiResult& result) {
+                      codexUiSubmit(request, answers, result);
+                    });
 }
 
 void startPlanSubmission(bool implement) {
   const PendingPlan* plan = g_app.card.currentPlan();
   if (!plan) return;
-  if (g_app.uiSubmitActive.load()) {
+  if (g_app.submission) {
     g_app.card.setSubmissionResult(false, L"已有提交正在处理");
     return;
   }
@@ -638,24 +546,10 @@ void startPlanSubmission(bool implement) {
     g_app.card.setSubmissionResult(false, L"请输入修改意见");
     return;
   }
-  if (g_app.uiSubmitThread.joinable()) g_app.uiSubmitThread.join();
-  PendingPlan planCopy = *plan;
-  g_app.uiSubmitThreadId = planCopy.threadId;
-  g_app.uiSubmitCallId = planCopy.planId;
-  g_app.uiSubmitIsPlan = true;
-  g_app.uiSubmitActive = true;
-  g_app.card.setSubmitting(true);
-  g_app.uiSubmitThread = std::thread([planCopy, revision, implement] {
-    CodexUiResult result;
-    codexUiPlanAction(planCopy, revision, implement, result);
-    {
-      std::lock_guard<std::mutex> lock(g_app.uiResultMutex);
-      g_app.uiResult = result;
-      g_app.uiResultReady = true;
-    }
-    g_app.uiSubmitActive = false;
-    if (g_app.window) PostMessageW(g_app.window, kUiSubmitDone, 0, 0);
-  });
+  startUiSubmission(plan->threadId, plan->planId, true,
+                    [plan = *plan, revision, implement](CodexUiResult& result) {
+                      codexUiPlanAction(plan, revision, implement, result);
+                    });
 }
 
 double nowMilliseconds() {
@@ -666,17 +560,18 @@ double nowMilliseconds() {
   }();
   LARGE_INTEGER counter{};
   QueryPerformanceCounter(&counter);
-  return static_cast<double>(counter.QuadPart) * 1000.0 /
-         static_cast<double>(frequency.QuadPart);
+  return static_cast<double>(counter.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart);
 }
 
 void updateFrameTimer() {
   bool visible = g_app.codexRunning && !g_app.userHidden;
   if (visible && !g_app.frameTimerRunning) {
+    timeBeginPeriod(1);
     g_app.lastFrameMs = nowMilliseconds();
     g_app.nextFrameMs = g_app.lastFrameMs + kFrameIntervalMs;
     g_app.frameTimerRunning = true;
   } else if (!visible && g_app.frameTimerRunning) {
+    timeEndPeriod(1);
     g_app.frameTimerRunning = false;
   }
 }
@@ -686,10 +581,9 @@ void updateVisibility() {
   if (visible) {
     ShowWindow(g_app.window, SW_SHOWNOACTIVATE);
     SetWindowPos(g_app.window, g_app.config.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
-                 g_app.windowPosition.x, g_app.windowPosition.y, 0, 0,
-                 SWP_NOACTIVATE | SWP_NOSIZE);
+                 g_app.windowPosition.x, g_app.windowPosition.y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
     renderFrame();
-    if (!g_app.cardDismissed && !g_app.monitor.pending().empty()) syncCard(true);
+    syncCard();
   } else {
     ShowWindow(g_app.window, SW_HIDE);
     g_app.card.hide();
@@ -697,13 +591,11 @@ void updateVisibility() {
   updateFrameTimer();
 }
 
-void playPlan(PetPlan plan) {
-  refreshLayout();
-  g_app.player.play(plan);
-}
+void playPlan(PetPlan plan) { g_app.pet->player.play(plan); }
 
 void applyScale(float scale, POINT anchorScreen, bool fromCursor) {
   float next = (std::min)(2.0f, (std::max)(0.4f, scale));
+  const float previousScale = g_app.config.scale;
   POINT oldPosition = g_app.windowPosition;
   int oldWidth = scaledWidth(g_app.config.scale);
   int oldHeight = scaledHeight(g_app.config.scale);
@@ -712,18 +604,23 @@ void applyScale(float scale, POINT anchorScreen, bool fromCursor) {
   float worldX = 0.0f;
   float worldY = 0.0f;
   if (fromCursor && inside) {
-    g_app.player.screenToWorld(static_cast<float>(anchorScreen.x - oldPosition.x),
-                               static_cast<float>(anchorScreen.y - oldPosition.y), worldX, worldY);
+    g_app.pet->player.screenToWorld(static_cast<float>(anchorScreen.x - oldPosition.x),
+                                    static_cast<float>(anchorScreen.y - oldPosition.y), worldX,
+                                    worldY);
   }
   g_app.config.scale = next;
   int newWidth = scaledWidth(next);
   int newHeight = scaledHeight(next);
   POINT position = oldPosition;
-  applyViewportSize();
+  if (!applyViewportSize()) {
+    g_app.config.scale = previousScale;
+    applyViewportSize();
+    return;
+  }
   if (fromCursor && inside) {
     float screenX = 0.0f;
     float screenY = 0.0f;
-    g_app.player.worldToScreen(worldX, worldY, screenX, screenY);
+    g_app.pet->player.worldToScreen(worldX, worldY, screenX, screenY);
     position.x = static_cast<LONG>(std::lround(anchorScreen.x - screenX));
     position.y = static_cast<LONG>(std::lround(anchorScreen.y - screenY));
   } else {
@@ -732,13 +629,15 @@ void applyScale(float scale, POINT anchorScreen, bool fromCursor) {
   }
   g_app.windowPosition = position;
   clampPosition(g_app.windowPosition, newWidth, newHeight);
-  SetWindowPos(g_app.window, HWND_TOPMOST, g_app.windowPosition.x, g_app.windowPosition.y, newWidth,
-               newHeight, SWP_NOACTIVATE);
+  SetWindowPos(g_app.window, nullptr, g_app.windowPosition.x, g_app.windowPosition.y, newWidth,
+               newHeight, SWP_NOZORDER | SWP_NOACTIVATE);
   if (g_app.dragging) {
     GetCursorPos(&g_app.dragCursorStart);
     g_app.dragWindowStart = g_app.windowPosition;
   }
   renderFrame();
+  g_app.config.x = g_app.windowPosition.x;
+  g_app.config.y = g_app.windowPosition.y;
   saveConfig();
 }
 
@@ -766,8 +665,8 @@ HICON createIconFromPng(const std::wstring& path, int size) {
   header.bV5AlphaMask = 0xFF000000;
   void* bits = nullptr;
   HDC dc = CreateCompatibleDC(nullptr);
-  HBITMAP color = CreateDIBSection(dc, reinterpret_cast<BITMAPINFO*>(&header), DIB_RGB_COLORS, &bits,
-                                   nullptr, 0);
+  HBITMAP color = CreateDIBSection(dc, reinterpret_cast<BITMAPINFO*>(&header), DIB_RGB_COLORS,
+                                   &bits, nullptr, 0);
   if (!color || !bits) {
     if (color) DeleteObject(color);
     DeleteDC(dc);
@@ -799,47 +698,95 @@ HICON createIconFromPng(const std::wstring& path, int size) {
   return icon;
 }
 
+void updateTrayIcon(DWORD action) {
+  NOTIFYICONDATAW tray{};
+  tray.cbSize = sizeof(tray);
+  tray.hWnd = g_app.window;
+  tray.uID = kTrayId;
+  tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+  tray.uCallbackMessage = kTrayMessage;
+  tray.hIcon = g_app.icon ? g_app.icon : LoadIconW(nullptr, IDI_APPLICATION);
+  wcsncpy(tray.szTip, (widen(g_app.pet->manifest.name) + L" · Codex Pet").c_str(), 127);
+  Shell_NotifyIconW(action, &tray);
+}
+
+std::unique_ptr<Character> prepareOperator(const std::string& id, Config config, bool restore) {
+  auto next = std::make_unique<Character>();
+  if (!loadOperatorManifest(g_app.assetRoot, id, next->manifest)) return {};
+  if (restore) {
+    config.form = Form::Base;
+    config.baseState = BaseState::Stand;
+    config.battleState = BattleState::Default;
+    loadConfig(config, profileDir(id) + L"\\state.json", true);
+  }
+  if (!next->player.load(g_app.renderer, next->manifest, config.form)) return {};
+  next->reset(config);
+  return next;
+}
+
+bool activateOperator(std::unique_ptr<Character> next) {
+  if (!next) return false;
+  next->player.setOnIdle([] { g_app.pet->stateMachine.markIdle(); });
+  saveConfig();
+  const int oldWidth = g_app.renderer.width();
+  g_app.pet.swap(next);
+  if (!applyViewportSize()) {
+    g_app.pet.swap(next);
+    applyViewportSize();
+    return false;
+  }
+  refreshLayout(true);
+  g_app.pet->player.play(g_app.pet->stateMachine.idlePlan());
+  g_app.pet->player.update(0);
+  g_app.windowPosition.x += (oldWidth - g_app.renderer.width()) / 2;
+  clampPosition(g_app.windowPosition, g_app.renderer.width(), g_app.renderer.height());
+  SetWindowPos(g_app.window, nullptr, g_app.windowPosition.x, g_app.windowPosition.y,
+               g_app.renderer.width(), g_app.renderer.height(), SWP_NOACTIVATE | SWP_NOZORDER);
+  g_app.config.x = g_app.windowPosition.x;
+  g_app.config.y = g_app.windowPosition.y;
+  auto oldSmall = g_app.smallIcon;
+  g_app.smallIcon = createIconFromPng(g_app.pet->manifest.avatarPath, 16);
+  SendMessageW(g_app.window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(g_app.smallIcon));
+  if (oldSmall) DestroyIcon(oldSmall);
+  auto oldIcon = g_app.icon;
+  g_app.icon = createIconFromPng(g_app.pet->manifest.avatarPath, 32);
+  SendMessageW(g_app.window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(g_app.icon));
+  updateTrayIcon(NIM_MODIFY);
+  if (oldIcon) DestroyIcon(oldIcon);
+  if (g_app.frameTimerRunning) renderFrame();
+  followCard();
+  saveConfig();
+  return true;
+}
+
 void showTrayMenu(HWND window) {
   HMENU menu = CreatePopupMenu();
   AppendMenuW(menu, MF_STRING, kCmdToggleShow, g_app.userHidden ? L"显示宠物" : L"隐藏宠物");
   AppendMenuW(menu, MF_STRING, kCmdOpenCodex, L"打开 Codex");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  {
-    HMENU form = CreatePopupMenu();
-    AppendMenuW(form, MF_STRING | (g_app.stateMachine.form == Form::Base ? MF_CHECKED : 0),
-                kCmdFormBase, L"基建形态");
-    AppendMenuW(form, MF_STRING | (g_app.stateMachine.form == Form::Battle ? MF_CHECKED : 0),
-                kCmdFormBattle, L"战斗形态");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(form), L"形态");
+  auto& sm = g_app.pet->stateMachine;
+  HMENU operators = CreatePopupMenu();
+  for (size_t i = 0; i < g_app.operators.size(); ++i) {
+    auto& op = g_app.operators[i];
+    AppendMenuW(operators, MF_STRING | (op.id == g_app.pet->manifest.id ? MF_CHECKED : 0),
+                kOperatorStart + i, widen(op.name).c_str());
   }
-  {
-    HMENU state = CreatePopupMenu();
-    if (g_app.stateMachine.form == Form::Base) {
-      AppendMenuW(state,
-                  MF_STRING | (g_app.stateMachine.baseState == BaseState::Stand ? MF_CHECKED : 0),
-                  kCmdBaseStand, L"站");
-      AppendMenuW(state,
-                  MF_STRING | (g_app.stateMachine.baseState == BaseState::Sit ? MF_CHECKED : 0),
-                  kCmdBaseSit, L"坐");
-      AppendMenuW(state,
-                  MF_STRING | (g_app.stateMachine.baseState == BaseState::Lie ? MF_CHECKED : 0),
-                  kCmdBaseLie, L"躺");
-    } else {
-      AppendMenuW(state,
-                  MF_STRING | (g_app.stateMachine.battleState == BattleState::Default ? MF_CHECKED : 0),
-                  kCmdBattleDefault, L"默认");
-      AppendMenuW(state,
-                  MF_STRING | (g_app.stateMachine.battleState == BattleState::Skill1 ? MF_CHECKED : 0),
-                  kCmdBattleSkill1, L"技能一");
-      AppendMenuW(state,
-                  MF_STRING | (g_app.stateMachine.battleState == BattleState::Skill2 ? MF_CHECKED : 0),
-                  kCmdBattleSkill2, L"技能二");
-      AppendMenuW(state,
-                  MF_STRING | (g_app.stateMachine.battleState == BattleState::Skill3 ? MF_CHECKED : 0),
-                  kCmdBattleSkill3, L"技能三");
-    }
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(state), L"状态");
-  }
+  AppendMenuW(operators, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(operators, MF_STRING, kCmdRefresh, L"重新扫描");
+  AppendMenuW(operators, MF_STRING, kCmdFolder, L"打开干员目录");
+  AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(operators), L"干员");
+  HMENU forms = CreatePopupMenu(), states = CreatePopupMenu();
+  for (auto f : {Form::Base, Form::Battle})
+    if (sm.caps.first(f) >= 0)
+      AppendMenuW(forms, MF_STRING | (sm.form == f ? MF_CHECKED : 0), kCmdFormBase + int(f),
+                  f == Form::Base ? L"基建" : L"战斗");
+  const wchar_t* labels[] = {L"站", L"坐", L"躺", L"默认", L"技能一", L"技能二", L"技能三"};
+  for (int i = 0; i < 7; ++i)
+    if (sm.caps.has(i) && (i < 3) == (sm.form == Form::Base))
+      AppendMenuW(states, MF_STRING | (sm.index(sm.form) == i ? MF_CHECKED : 0), kCmdBaseStand + i,
+                  labels[i]);
+  AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(forms), L"形态");
+  AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(states), L"状态");
   {
     HMENU size = CreatePopupMenu();
     AppendMenuW(size, MF_STRING, kCmdScale50, L"50%");
@@ -869,6 +816,35 @@ void showTrayMenu(HWND window) {
   PostMessageW(window, WM_NULL, 0, 0);
   DestroyMenu(menu);
   if (!command) return;
+  if (command >= kOperatorStart && command - kOperatorStart < g_app.operators.size()) {
+    if (!g_app.loading.valid()) {
+      saveConfig();
+      try {
+        g_app.loading =
+            std::async(std::launch::async, prepareOperator,
+                       g_app.operators[command - kOperatorStart].id, g_app.config, true);
+        SetTimer(window, kLoadTimer, 16, nullptr);
+      } catch (const std::exception&) {
+        MessageBoxW(window, L"无法启动加载线程，已保留当前干员。", L"Codex Pet", MB_ICONWARNING);
+      }
+    }
+    return;
+  }
+  if (command == kCmdRefresh) {
+    g_app.operators = scanOperators(g_app.assetRoot);
+    PostMessageW(window, kTrayMessage, 0, WM_RBUTTONUP);
+    return;
+  }
+  if (command == kCmdFolder) {
+    ShellExecuteW(nullptr, L"open", (g_app.assetRoot + L"\\operators").c_str(), nullptr, nullptr,
+                  SW_SHOWNORMAL);
+    return;
+  }
+  if (command >= kCmdBaseStand && command <= kCmdBattleSkill3) {
+    playPlan(g_app.pet->stateMachine.select(command - kCmdBaseStand));
+    saveConfig();
+    return;
+  }
 
   POINT anchor = g_app.windowPosition;
   anchor.x += scaledWidth(g_app.config.scale) / 2;
@@ -882,53 +858,11 @@ void showTrayMenu(HWND window) {
       openCodex();
       break;
     case kCmdFormBase:
-      playPlan(g_app.stateMachine.setForm(Form::Base));
+      playPlan(g_app.pet->stateMachine.setForm(Form::Base));
       saveConfig();
       break;
     case kCmdFormBattle:
-      playPlan(g_app.stateMachine.setForm(Form::Battle));
-      saveConfig();
-      break;
-    case kCmdBaseStand:
-      playPlan(g_app.stateMachine.setBaseState(BaseState::Stand));
-      g_app.config.form = Form::Base;
-      g_app.config.baseState = BaseState::Stand;
-      saveConfig();
-      break;
-    case kCmdBaseSit:
-      playPlan(g_app.stateMachine.setBaseState(BaseState::Sit));
-      g_app.config.form = Form::Base;
-      g_app.config.baseState = BaseState::Sit;
-      saveConfig();
-      break;
-    case kCmdBaseLie:
-      playPlan(g_app.stateMachine.setBaseState(BaseState::Lie));
-      g_app.config.form = Form::Base;
-      g_app.config.baseState = BaseState::Lie;
-      saveConfig();
-      break;
-    case kCmdBattleDefault:
-      playPlan(g_app.stateMachine.setBattleState(BattleState::Default));
-      g_app.config.form = Form::Battle;
-      g_app.config.battleState = BattleState::Default;
-      saveConfig();
-      break;
-    case kCmdBattleSkill1:
-      playPlan(g_app.stateMachine.setBattleState(BattleState::Skill1));
-      g_app.config.form = Form::Battle;
-      g_app.config.battleState = BattleState::Skill1;
-      saveConfig();
-      break;
-    case kCmdBattleSkill2:
-      playPlan(g_app.stateMachine.setBattleState(BattleState::Skill2));
-      g_app.config.form = Form::Battle;
-      g_app.config.battleState = BattleState::Skill2;
-      saveConfig();
-      break;
-    case kCmdBattleSkill3:
-      playPlan(g_app.stateMachine.setBattleState(BattleState::Skill3));
-      g_app.config.form = Form::Battle;
-      g_app.config.battleState = BattleState::Skill3;
+      playPlan(g_app.pet->stateMachine.setForm(Form::Battle));
       saveConfig();
       break;
     case kCmdScale50:
@@ -957,8 +891,8 @@ void showTrayMenu(HWND window) {
       break;
     case kCmdToggleTop:
       g_app.config.alwaysOnTop = !g_app.config.alwaysOnTop;
-      SetWindowPos(g_app.window, g_app.config.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
-                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      SetWindowPos(g_app.window, g_app.config.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0,
+                   0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
       saveConfig();
       break;
     case kCmdToggleAutostart:
@@ -977,10 +911,9 @@ void showTrayMenu(HWND window) {
 void onPointerDown(HWND window, LPARAM lParam) {
   int x = GET_X_LPARAM(lParam);
   int y = GET_Y_LPARAM(lParam);
-  if (!g_app.player.hitTest(static_cast<float>(x), static_cast<float>(y))) return;
+  if (!g_app.pet->player.hitTest(static_cast<float>(x), static_cast<float>(y))) return;
   g_app.dragging = true;
   g_app.dragMoved = false;
-  g_app.dragPlanStarted = false;
   g_app.dragMode = DragMode::None;
   g_app.dragLastSign = 0;
   GetCursorPos(&g_app.dragCursorStart);
@@ -992,7 +925,7 @@ void onPointerMove(HWND window, LPARAM lParam) {
   int x = GET_X_LPARAM(lParam);
   int y = GET_Y_LPARAM(lParam);
   if (!g_app.dragging) {
-    bool over = g_app.player.hitTest(static_cast<float>(x), static_cast<float>(y));
+    bool over = g_app.pet->player.hitTest(static_cast<float>(x), static_cast<float>(y));
     SetCursor(LoadCursorW(nullptr, over ? IDC_HAND : IDC_ARROW));
     return;
   }
@@ -1002,8 +935,7 @@ void onPointerMove(HWND window, LPARAM lParam) {
   int dy = cursor.y - g_app.dragCursorStart.y;
   if (!g_app.dragMoved && std::abs(dx) + std::abs(dy) > 3) {
     g_app.dragMoved = true;
-    g_app.dragPlanStarted = true;
-    PetPlan plan = g_app.stateMachine.dragStart();
+    PetPlan plan = g_app.pet->stateMachine.dragStart();
     g_app.dragMode = plan.dragMode;
     playPlan(plan);
     SetCursor(LoadCursorW(nullptr, plan.dragMode == DragMode::None ? IDC_ARROW : IDC_SIZEALL));
@@ -1013,25 +945,26 @@ void onPointerMove(HWND window, LPARAM lParam) {
     int sign = dx > 0 ? 1 : -1;
     if (sign != g_app.dragLastSign) {
       g_app.dragLastSign = sign;
-      g_app.player.setFacing(sign);
+      g_app.pet->player.setFacing(sign);
     }
   }
   POINT target{g_app.dragWindowStart.x + dx, g_app.dragWindowStart.y + dy};
   moveWindowTo(target);
 }
 
-void onPointerUp(HWND window) {
+void onPointerUp(bool captureLost) {
   if (!g_app.dragging) return;
   g_app.dragging = false;
-  ReleaseCapture();
+  if (!captureLost) ReleaseCapture();
   if (g_app.dragMoved) {
-    playPlan(g_app.stateMachine.dragEnd());
+    playPlan(g_app.pet->stateMachine.dragEnd());
     g_app.config.x = g_app.windowPosition.x;
     g_app.config.y = g_app.windowPosition.y;
     saveConfig();
     SetCursor(LoadCursorW(nullptr, IDC_HAND));
     return;
   }
+  if (captureLost) return;
   ULONGLONG now = GetTickCount64();
   if (g_app.lastClickTick && now - g_app.lastClickTick < 300) {
     g_app.lastClickTick = 0;
@@ -1039,7 +972,7 @@ void onPointerUp(HWND window) {
     return;
   }
   g_app.lastClickTick = now;
-  playPlan(g_app.stateMachine.click());
+  playPlan(g_app.pet->stateMachine.click());
 }
 
 LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -1050,10 +983,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       if (g_app.dotVisible) {
         float dx = static_cast<float>(point.x - g_app.dotPosition.x);
         float dy = static_cast<float>(point.y - g_app.dotPosition.y);
-        float radius = 10.0f * g_app.dpiScale;
-        if (dx * dx + dy * dy <= radius * radius) return HTCLIENT;
+        float radius = 12.0f * g_app.dpiScale;
+        if (dx * dx + dy * dy <= radius * radius || PtInRect(&g_app.badge, point)) return HTCLIENT;
       }
-      if (!g_app.player.hitTest(static_cast<float>(point.x), static_cast<float>(point.y))) {
+      if (!g_app.pet->player.hitTest(static_cast<float>(point.x), static_cast<float>(point.y))) {
         return HTTRANSPARENT;
       }
       return HTCLIENT;
@@ -1064,8 +997,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         int y = GET_Y_LPARAM(lParam);
         float dx = static_cast<float>(x - g_app.dotPosition.x);
         float dy = static_cast<float>(y - g_app.dotPosition.y);
-        float radius = 10.0f * g_app.dpiScale;
-        if (dx * dx + dy * dy <= radius * radius) {
+        float radius = 12.0f * g_app.dpiScale;
+        if (dx * dx + dy * dy <= radius * radius || PtInRect(&g_app.badge, POINT{x, y})) {
           PETLOG("pet: dot click\n");
           toggleCard();
           return 0;
@@ -1077,12 +1010,15 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       onPointerMove(window, lParam);
       return 0;
     case WM_LBUTTONUP:
-      onPointerUp(window);
+      onPointerUp(false);
+      return 0;
+    case WM_CAPTURECHANGED:
+      onPointerUp(true);
       return 0;
     case WM_MBUTTONDOWN: {
       int x = GET_X_LPARAM(lParam);
       int y = GET_Y_LPARAM(lParam);
-      if (g_app.player.hitTest(static_cast<float>(x), static_cast<float>(y))) {
+      if (g_app.pet->player.hitTest(static_cast<float>(x), static_cast<float>(y))) {
         POINT cursor{};
         GetCursorPos(&cursor);
         applyScale(kDefaultScale, cursor, true);
@@ -1101,25 +1037,44 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       return 0;
     }
     case WM_XBUTTONDOWN: {
-      if (g_app.stateMachine.busy) return TRUE;
+      if (g_app.pet->stateMachine.busy) return TRUE;
       WORD button = GET_XBUTTON_WPARAM(wParam);
-      playPlan(button == XBUTTON1 ? g_app.stateMachine.cycleState()
-                                  : g_app.stateMachine.toggleForm());
-      g_app.config.form = g_app.stateMachine.form;
-      g_app.config.baseState = g_app.stateMachine.baseState;
-      g_app.config.battleState = g_app.stateMachine.battleState;
+      playPlan(button == XBUTTON1 ? g_app.pet->stateMachine.cycleState()
+                                  : g_app.pet->stateMachine.toggleForm());
+      g_app.config.form = g_app.pet->stateMachine.form;
+      g_app.config.baseState = g_app.pet->stateMachine.baseState;
+      g_app.config.battleState = g_app.pet->stateMachine.battleState;
       saveConfig();
       return TRUE;
     }
     case WM_RBUTTONUP: {
       int x = GET_X_LPARAM(lParam);
       int y = GET_Y_LPARAM(lParam);
-      if (g_app.player.hitTest(static_cast<float>(x), static_cast<float>(y))) {
+      if (g_app.pet->player.hitTest(static_cast<float>(x), static_cast<float>(y))) {
         showTrayMenu(window);
       }
       return 0;
     }
+    case CardWindow::kDismiss:
+      g_app.card.hide();
+      return 0;
+    case kSessionsChanged:
+      if (g_app.sessionWatcher.takeLatest(g_app.sessions)) syncCard();
+      return 0;
     case WM_TIMER:
+      if (wParam == kLoadTimer && g_app.loading.valid() && !g_app.dragging &&
+          g_app.loading.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+        KillTimer(window, kLoadTimer);
+        bool ok = false;
+        try {
+          ok = activateOperator(g_app.loading.get());
+        } catch (const std::exception&) {
+        }
+        if (!ok)
+          MessageBoxW(window, L"无法加载干员。请检查模型、贴图和待机动作。已保留上一位干员。",
+                      L"Codex Pet", MB_ICONWARNING);
+        return 0;
+      }
       if (wParam == kTimerWatch) {
         bool running = isCodexRunning();
         if (running != g_app.codexRunning) {
@@ -1128,17 +1083,33 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         return 0;
       }
-      if (wParam == kTimerSession) {
+      if (wParam == kTimerLayout) {
         refreshLayout();
-        int64_t now = nowUnixMs();
-        g_app.monitor.tick(now);
-        g_app.monitor.refreshReceipts(now);
-        syncCard(false);
+
         return 0;
       }
       break;
+    case WM_DPICHANGED: {
+      g_app.dpiScale = static_cast<float>(LOWORD(wParam)) / USER_DEFAULT_SCREEN_DPI;
+      if (g_app.renderer.width() == 0) return 0;
+      const auto& suggested = *reinterpret_cast<const RECT*>(lParam);
+      g_app.windowPosition = {suggested.left, suggested.top};
+      const int width = scaledWidth(g_app.config.scale);
+      const int height = scaledHeight(g_app.config.scale);
+      const bool resized = applyViewportSize();
+      g_app.card.setDpiScale(g_app.dpiScale);
+      SetWindowPos(window, nullptr, suggested.left, suggested.top, width, height,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+      if (g_app.dragging) {
+        GetCursorPos(&g_app.dragCursorStart);
+        g_app.dragWindowStart = g_app.windowPosition;
+      }
+      if (resized && g_app.frameTimerRunning) renderFrame();
+      followCard();
+      return 0;
+    }
     case WM_MOVE:
-      if (g_app.card.visible()) positionCardWindow();
+      followCard();
       return 0;
     case CardWindow::kRowClick: {
       int index = static_cast<int>(wParam);
@@ -1146,14 +1117,19 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       if (index >= 0 && index < static_cast<int>(messages.size())) {
         const int pendingIndex = pendingIndexForThread(messages[index].threadId);
         if (pendingIndex >= 0) {
+          g_app.card.setPending(g_app.sessions.pending, g_app.dpiScale, true);
           g_app.card.showPending(static_cast<size_t>(pendingIndex));
-          g_app.cardDismissed = false;
           positionCardWindow();
           return 0;
         }
+        for (const auto& plan : g_app.sessions.plans)
+          if (plan.threadId == messages[index].threadId) {
+            g_app.card.setPlan(plan, g_app.dpiScale);
+            positionCardWindow();
+            return 0;
+          }
         openCodex(messages[index].threadId);
         g_app.card.hide();
-        g_app.cardDismissed = true;
       }
       return 0;
     }
@@ -1163,7 +1139,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       return 0;
     }
     case CardWindow::kShowList:
-      g_app.card.setMessages(g_app.monitor.visible(), g_app.dpiScale);
+      g_app.card.setMessages(g_app.sessions.visible, g_app.dpiScale);
       if (g_app.card.visible()) positionCardWindow();
       return 0;
     case CardWindow::kSubmitQuestion:
@@ -1173,21 +1149,21 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       startPlanSubmission(wParam != 0);
       return 0;
     case kUiSubmitDone: {
-      if (g_app.uiSubmitThread.joinable()) g_app.uiSubmitThread.join();
+      const auto submission = g_app.submission;
+      if (!submission) return 0;
       CodexUiResult result;
       {
-        std::lock_guard<std::mutex> lock(g_app.uiResultMutex);
-        result = g_app.uiResult;
-        g_app.uiResultReady = false;
+        std::lock_guard<std::mutex> lock(submission->mutex);
+        if (!submission->finished) return 0;
+        result = std::move(submission->result);
       }
+      g_app.submission.reset();
       const PendingRequest* current = g_app.card.currentRequest();
       const PendingPlan* currentPlan = g_app.card.currentPlan();
-      if ((g_app.uiSubmitIsPlan && currentPlan &&
-           currentPlan->threadId == g_app.uiSubmitThreadId &&
-           currentPlan->planId == g_app.uiSubmitCallId) ||
-          (!g_app.uiSubmitIsPlan && current &&
-           current->threadId == g_app.uiSubmitThreadId &&
-           current->callId == g_app.uiSubmitCallId)) {
+      if ((submission->isPlan && currentPlan && currentPlan->threadId == submission->threadId &&
+           currentPlan->planId == submission->itemId) ||
+          (!submission->isPlan && current && current->threadId == submission->threadId &&
+           current->callId == submission->itemId)) {
         g_app.card.setSubmissionResult(result.ok, result.message);
       }
       return 0;
@@ -1206,8 +1182,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       return 0;
     case WM_DESTROY:
       KillTimer(window, kTimerWatch);
-      KillTimer(window, kTimerSession);
-      if (g_app.uiSubmitThread.joinable()) g_app.uiSubmitThread.detach();
+      KillTimer(window, kTimerLayout);
+      if (g_app.submission) {
+        std::lock_guard<std::mutex> lock(g_app.submission->mutex);
+        g_app.submission->window = nullptr;
+      }
       g_app.card.destroy();
       PostQuitMessage(0);
       return 0;
@@ -1217,23 +1196,69 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
   return DefWindowProcW(window, message, wParam, lParam);
 }
 
+int benchmarkFrames = 0;
+bool updateOnly = false;
+std::string actionKey;
+bool leftFacing = false, snapshotDot = false, tracePlacement = false;
 int runSnapshot(const std::wstring& outputPath) {
   PETLOG("pet: snapshot form=%d base=%d battle=%d scale=%.2f\n",
          static_cast<int>(g_app.config.form), static_cast<int>(g_app.config.baseState),
          static_cast<int>(g_app.config.battleState), g_app.config.scale);
   if (!g_app.renderer.init()) return 2;
-  if (!g_app.player.load(g_app.renderer, g_app.manifest, g_app.config.form)) return 3;
-  g_app.player.setSlotFilter(g_slotFilter);
-  g_app.player.setReverseOrder(g_reverseOrder);
-  applyViewportSize();
-  g_app.stateMachine.reset(g_app.config.form, g_app.config.baseState, g_app.config.battleState);
-  g_app.player.play(g_app.stateMachine.idlePlan());
-  for (int i = 0; i < snapshotFrames; ++i) g_app.player.update(1.0f / 30.0f);
-  g_app.renderer.begin();
-  g_app.player.render(g_app.renderer);
-  g_app.renderer.end();
-  if (!g_app.renderer.savePng(outputPath)) return 4;
-  g_app.player.shutdown();
+  if (!g_app.pet->player.load(g_app.renderer, g_app.pet->manifest, g_app.config.form)) return 3;
+  g_app.pet->player.setSlotFilter(g_slotFilter);
+  g_app.pet->player.setReverseOrder(g_reverseOrder);
+  if (!applyViewportSize()) return 4;
+  g_app.pet->reset(g_app.config);
+  g_app.pet->player.play(g_app.pet->stateMachine.idlePlan());
+  if (leftFacing) g_app.pet->player.setFacing(-1);
+  g_app.pet->player.update(0);
+  if (!actionKey.empty()) {
+    auto& sm = g_app.pet->stateMachine;
+    if (actionKey == "click")
+      g_app.pet->player.play(sm.click());
+    else if (actionKey == "drag")
+      g_app.pet->player.play(sm.dragStart());
+    else if (actionKey == "toggle")
+      g_app.pet->player.play(sm.toggleForm());
+    else if (g_app.pet->manifest.animations[int(sm.form)].count(actionKey))
+      g_app.pet->player.play(PetPlan{{Step{sm.form, actionKey, true}}});
+    else
+      return 5;
+  }
+  for (int i = 0; i < snapshotFrames; ++i) {
+    g_app.pet->player.update(1.0f / 30.0f);
+    if (tracePlacement && i + 1 < snapshotFrames) g_app.pet->player.printPlacement();
+  }
+  if (benchmarkFrames) {
+    std::vector<double> times;
+    times.reserve(benchmarkFrames);
+    for (int i = -120; i < benchmarkFrames; ++i) {
+      const auto start = nowMilliseconds();
+      g_app.pet->player.update(1.f / 60);
+      if (!updateOnly) {
+        if (!g_app.renderer.begin()) return 4;
+        g_app.pet->player.render(g_app.renderer);
+        if (!g_app.renderer.end()) return 4;
+      }
+      if (i >= 0) times.push_back(nowMilliseconds() - start);
+    }
+    std::sort(times.begin(), times.end());
+    printf("%s frames=%d p50=%.4fms p95=%.4fms p99=%.4fms\n",
+           updateOnly ? "update" : "offscreen+readback", benchmarkFrames, times[times.size() / 2],
+           times[times.size() * 95 / 100], times[times.size() * 99 / 100]);
+    return 0;
+  }
+  if (!g_app.renderer.begin()) return 4;
+  g_app.pet->player.render(g_app.renderer);
+  g_app.pet->player.printPlacement();
+  if (snapshotDot) {
+    g_app.dotTexture = createDotTexture(g_app.renderer);
+    g_app.sessions.hasWaiting = true;
+    drawDot();
+  }
+  if (!g_app.renderer.end() || !g_app.renderer.savePng(outputPath)) return 4;
+  g_app.pet->player.shutdown();
   g_app.renderer.shutdown();
   return 0;
 }
@@ -1252,8 +1277,10 @@ void testPlan(PetStateMachine& sm, const char* label, PetPlan plan) {
   sm.markIdle();
 }
 
-void runSelfTest() {
+bool runSelfTest() {
   PetStateMachine sm;
+  sm.caps = g_app.pet->manifest.caps;
+  sm.reset(Form::Base, BaseState::Stand, BattleState::Default);
   testPlan(sm, "base idle", sm.idlePlan());
   testPlan(sm, "base click", sm.click());
   testPlan(sm, "base drag start", sm.dragStart());
@@ -1284,19 +1311,62 @@ void runSelfTest() {
   testPlan(sm, "form -> base (skill3)", sm.setForm(Form::Base));
   testPlan(sm, "form -> battle (skill3)", sm.setForm(Form::Battle));
   testPlan(sm, "state -> default (from battle)", sm.setBattleState(BattleState::Default));
+  for (int i = 0; i < 7; ++i)
+    if (sm.caps.has(i)) {
+      sm.select(i);
+      sm.markIdle();
+      for (auto plan :
+           {sm.click(), sm.dragStart(), sm.dragEnd(), sm.cycleState(), sm.toggleForm()}) {
+        if (plan.steps.empty() || !plan.steps.back().loop) return false;
+        for (const auto& step : plan.steps)
+          if (!g_app.pet->manifest.animations[int(step.model)].count(step.anim)) return false;
+      }
+    }
+  OperatorManifest minimal;
+  if (!resolveClips(minimal, 0, {"Relax"}) || minimal.caps.has(1) || minimal.caps.has(3))
+    return false;
+  sm.caps = minimal.caps;
+  sm.reset(Form::Battle, BaseState::Lie, BattleState::Skill3);
+  if (sm.toggleForm().steps.back().anim != "standIdle" ||
+      sm.cycleState().steps.back().anim != "standIdle")
+    return false;
+  NotificationController events;
+  SessionView v;
+  v.visible.push_back({"test", "", SessionStatus::Done, 10, 20, false});
+  if (events.update(v, 30)) return false;
+  v.visible.front().completedAt = 50;
+  if (!events.update(v, 30) || events.update(v, 30)) return false;
+  v.pending.push_back({"test", "title", "call"});
+  if (!events.update(v, 30) || events.update(v, 30)) return false;
+  int side = -1;
+  auto point =
+      placeCard({-1920, 0, 0, 1080}, {-1900, 0, -1700, 210}, {-1800, 50}, 320, 440, 12, side);
+  if (side != 1 || point.x < -1920 || point.y < 0 || point.x + 320 > 0) return false;
+  for (float scale : {1.f, 1.25f, 1.5f, 2.f}) {
+    CardWindow preview;
+    PendingRequest request{"test", "title", "call"};
+    request.questions.push_back({"q", "", std::string(2048, 'A'), true, {{"a", "b"}}});
+    preview.setPending({request}, scale, true);
+    bool ok = preview.width() == int(320 * scale) && preview.height() == int(440 * scale);
+    preview.setMessages(std::vector<SessionMessage>(16), scale);
+    ok = ok && preview.height() == int(440 * scale) && preview.rowCount() == 16;
+    preview.destroy();
+    if (!ok) return false;
+  }
+  printf("behavior: PASS\n");
+  return true;
 }
 
 void runDump(const std::string& key) {
   if (!g_app.renderer.init()) return;
-  if (!g_app.player.load(g_app.renderer, g_app.manifest, Form::Base)) return;
-  g_app.player.dumpAnimation(key);
+  if (!g_app.pet->player.load(g_app.renderer, g_app.pet->manifest, Form::Base)) return;
+  g_app.pet->player.dumpAnimation(key);
 }
 
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   setvbuf(stdout, nullptr, _IONBF, 0);
-  SetProcessDPIAware();
   g_app.instance = instance;
   g_app.exePath = [] {
     wchar_t buffer[MAX_PATH * 4];
@@ -1305,22 +1375,54 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   }();
   g_app.assetRoot = findAssetRoot();
   g_app.configPath = configDirectory() + L"\\config.json";
-  loadConfig(g_app.config);
-  if (!loadOperatorManifest(g_app.assetRoot, "char_1015_aglna2", g_app.manifest)) {
-    MessageBoxW(nullptr, L"无法读取干员资源，请确认 assets/operators 目录存在。", L"Codex Pet",
-                MB_ICONERROR);
-    return 1;
-  }
-
+  loadConfig(g_app.config, g_app.configPath);
+  g_app.operators = scanOperators(g_app.assetRoot);
+  std::string requested;
+  bool validate = false;
+  int stress = 0, windowFrames = 0;
+  bool watchTest = false;
   int argc = 0;
   LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-  std::wstring snapshotPath;
+  std::wstring snapshotPath, cardPreview;
   bool selfTest = false;
   bool selfTestQuestions = false;
   bool dumpCodexUi = false;
   std::string dumpKey;
   for (int i = 1; i < argc; ++i) {
-    if (_wcsicmp(argv[i], L"--snapshot") == 0 && i + 1 < argc) {
+    if (_wcsicmp(argv[i], L"--benchmark-window") == 0 && i + 1 < argc) {
+      windowFrames = std::clamp(_wtoi(argv[++i]), 60, 36000);
+    } else if (_wcsicmp(argv[i], L"--watch-test") == 0) {
+      watchTest = true;
+    } else if (_wcsicmp(argv[i], L"--assets") == 0 && i + 1 < argc) {
+      g_app.assetRoot = argv[++i];
+      g_app.operators = scanOperators(g_app.assetRoot);
+    } else if (_wcsicmp(argv[i], L"--stress-load") == 0 && i + 1 < argc) {
+      stress = std::clamp(_wtoi(argv[++i]), 1, 1000);
+    } else if (_wcsicmp(argv[i], L"--card") == 0 && i + 1 < argc) {
+      cardPreview = argv[++i];
+    } else if (_wcsicmp(argv[i], L"--list-operators") == 0) {
+      for (const auto& op : g_app.operators) printf("%s\t%s\n", op.id.c_str(), op.name.c_str());
+      LocalFree(argv);
+      return 0;
+    } else if ((_wcsicmp(argv[i], L"--operator") == 0 ||
+                _wcsicmp(argv[i], L"--validate-operator") == 0) &&
+               i + 1 < argc) {
+      validate = _wcsicmp(argv[i], L"--validate-operator") == 0;
+      requested = narrow(argv[++i]);
+    } else if (_wcsicmp(argv[i], L"--action") == 0 && i + 1 < argc) {
+      actionKey = narrow(argv[++i]);
+    } else if (_wcsicmp(argv[i], L"--left") == 0) {
+      leftFacing = true;
+    } else if (_wcsicmp(argv[i], L"--trace-placement") == 0) {
+      tracePlacement = true;
+    } else if (_wcsicmp(argv[i], L"--dot") == 0) {
+      snapshotDot = true;
+    } else if ((_wcsicmp(argv[i], L"--benchmark") == 0 ||
+                _wcsicmp(argv[i], L"--benchmark-update") == 0) &&
+               i + 1 < argc) {
+      updateOnly = _wcsicmp(argv[i], L"--benchmark-update") == 0;
+      benchmarkFrames = std::clamp(_wtoi(argv[++i]), 100, 100000);
+    } else if (_wcsicmp(argv[i], L"--snapshot") == 0 && i + 1 < argc) {
       snapshotPath = argv[i + 1];
     } else if (_wcsicmp(argv[i], L"--selftest") == 0) {
       selfTest = true;
@@ -1339,10 +1441,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     } else if (_wcsicmp(argv[i], L"--form") == 0 && i + 1 < argc) {
       g_app.config.form = _wcsicmp(argv[i + 1], L"battle") == 0 ? Form::Battle : Form::Base;
     } else if (_wcsicmp(argv[i], L"--base") == 0 && i + 1 < argc) {
-      g_app.config.baseState = _wcsicmp(argv[i + 1], L"sit") == 0
-                                   ? BaseState::Sit
-                                   : (_wcsicmp(argv[i + 1], L"lie") == 0 ? BaseState::Lie
-                                                                         : BaseState::Stand);
+      g_app.config.baseState =
+          _wcsicmp(argv[i + 1], L"sit") == 0
+              ? BaseState::Sit
+              : (_wcsicmp(argv[i + 1], L"lie") == 0 ? BaseState::Lie : BaseState::Stand);
     } else if (_wcsicmp(argv[i], L"--battle") == 0 && i + 1 < argc) {
       g_app.config.battleState =
           _wcsicmp(argv[i + 1], L"skill1") == 0
@@ -1357,14 +1459,54 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   }
   if (argv) LocalFree(argv);
 
-  if (selfTest) {
-    runSelfTest();
-    return 0;
+  if (watchTest) {
+    // The fixture harness uses a private CODEX_HOME. Never open or submit a question here.
+    if (!_wgetenv(L"CODEX_HOME")) return 2;
+    HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_app.sessionWatcher.start([ready] { SetEvent(ready); });
+    printf("watching\n");
+    int stage = 0;
+    ULONGLONG until = GetTickCount64() + 10000;
+    while (GetTickCount64() < until && stage < 3) {
+      if (WaitForSingleObject(ready, 150) != WAIT_OBJECT_0 ||
+          !g_app.sessionWatcher.takeLatest(g_app.sessions))
+        continue;
+      if ((stage == 0 && g_app.sessions.hasRunning) || (stage == 1 && g_app.sessions.hasWaiting) ||
+          (stage == 2 && g_app.sessions.hasUnread && !g_app.sessions.hasWaiting))
+        printf("stage %d\n", ++stage);
+    }
+    g_app.sessionWatcher.stop();
+    CloseHandle(ready);
+    return stage == 3 ? 0 : 3;
+  }
+  if (!cardPreview.empty()) {
+    auto& card = g_app.card;
+    if (cardPreview == L"list") {
+      card.setMessages({{"a", "桌面宠物布局设计", SessionStatus::Waiting, 1700000000000},
+                        {"b", "整理本周项目进展", SessionStatus::Failed, 0, 1700000000000},
+                        {"c", "导出动画预览", SessionStatus::Running, 1700000000000},
+                        {"d", "更新干员配置", SessionStatus::Done, 0, 1700000000000}},
+                       1);
+    } else if (cardPreview == L"question") {
+      PendingRequest request{"test", "桌面宠物布局设计", "example"};
+      request.questions.push_back({"a",
+                                   "消息提醒",
+                                   "希望怎样展示新的会话消息？",
+                                   true,
+                                   {{"自动展开", "完成、失败或需要回答时自动显示。"},
+                                    {"仅显示提示点", "点击干员旁的提示点查看详细内容。"}}});
+      card.setPending({request}, 1, true);
+    } else if (cardPreview == L"plan")
+      card.setPlan({"test", "更新干员配置", "p", "检查动作映射，保留可用的基建和战斗姿势。"}, 1);
+    else
+      return 1;
+    bool ok = card.savePreview(snapshotPath);
+    card.destroy();
+    return ok ? 0 : 1;
   }
   if (selfTestQuestions) {
-    SessionMonitor monitor;
     std::string error;
-    const bool ok = monitor.runQuestionSelfTest(&error);
+    const bool ok = SessionMonitor::runQuestionSelfTest(&error);
     printf("question parser: %s%s%s\n", ok ? "PASS" : "FAIL", error.empty() ? "" : " - ",
            error.c_str());
     return ok ? 0 : 1;
@@ -1374,30 +1516,69 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     fputs(dump.c_str(), stdout);
     return 0;
   }
+  auto id = requested.empty() ? g_app.config.operatorId : requested;
+  if (!loadOperatorManifest(g_app.assetRoot, id, g_app.pet->manifest)) {
+    if (!requested.empty() || g_app.operators.empty() ||
+        !loadOperatorManifest(g_app.assetRoot, g_app.operators.front().id, g_app.pet->manifest)) {
+      fprintf(stderr, "Invalid operator '%s': check id, pet.json and Spine 3.8 paths\n",
+              id.c_str());
+      if (argc == 1)
+        MessageBoxW(nullptr, L"无可用干员，请检查 assets/operators。", L"Codex Pet", MB_ICONERROR);
+      return 1;
+    }
+  }
+  if (stress) {
+    if (!g_app.renderer.init() || g_app.operators.empty()) return 1;
+    if (!g_app.renderer.resize(320, 320)) return 2;
+    for (int i = 0; i < stress; ++i) {
+      auto next = prepareOperator(g_app.operators[i % g_app.operators.size()].id, {}, false);
+      if (!next) return 3;
+      next->player.setViewport(320, 320, 1);
+      next->player.play(next->stateMachine.idlePlan());
+      next->player.update(.016f);
+      if (!g_app.renderer.begin()) return 4;
+      next->player.render(g_app.renderer);
+      if (!g_app.renderer.end()) return 4;
+      g_app.pet = std::move(next);
+    }
+    g_app.pet.reset();
+    printf("loads=%d remaining textures=%zu\n", stress, g_app.renderer.textureCount());
+    return g_app.renderer.textureCount() != 0;
+  }
+  if (selfTest || validate) {
+    if (!g_app.renderer.init() ||
+        !g_app.pet->player.load(g_app.renderer, g_app.pet->manifest, Form::Base))
+      return 3;
+    for (int i = 0; i < 7; ++i)
+      if (g_app.pet->manifest.caps.has(i))
+        printf("state %s %s\n", stateName(i), g_app.pet->manifest.caps.idle[i].c_str());
+    if (validate)
+      for (int i = 0; i < 2; ++i) {
+        for (const auto& [key, name] : g_app.pet->manifest.animations[i])
+          printf("mapped\t%d\t%s\t%s\n", i, key.c_str(), name.c_str());
+        for (auto& name : g_app.pet->manifest.unmapped[i])
+          printf("unmapped\t%d\t%s\n", i, name.c_str());
+      }
+    if (selfTest) return runSelfTest() ? 0 : 1;
+    return 0;
+  }
   if (!dumpKey.empty()) {
     runDump(dumpKey);
     return 0;
   }
 
-  using SetDpiContextFn = BOOL(WINAPI*)(HANDLE);
   using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
   HMODULE user32 = GetModuleHandleW(L"user32.dll");
-  auto setDpiContext = reinterpret_cast<SetDpiContextFn>(
-      reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDpiAwarenessContext")));
-  if (setDpiContext) {
-    setDpiContext(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4)));
-  } else {
-    SetProcessDPIAware();
-  }
   auto getDpiForWindow = reinterpret_cast<GetDpiForWindowFn>(
       reinterpret_cast<void*>(GetProcAddress(user32, "GetDpiForWindow")));
   g_app.dpiScale = 1.0f;
 
-  if (!snapshotPath.empty()) {
+  if (benchmarkFrames || !snapshotPath.empty()) {
     int code = runSnapshot(snapshotPath);
     return code;
   }
 
+  loadConfig(g_app.config, profileDir(g_app.pet->manifest.id) + L"\\state.json", true);
   HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\ArknightsOperators4CodexPetNative");
   if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
     return 0;
@@ -1418,21 +1599,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   windowClass.hInstance = instance;
   windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   windowClass.lpszClassName = L"ArknightsOperators4CodexPetNative";
-  g_app.icon = createIconFromPng(g_app.manifest.avatarPath, 32);
-  g_app.smallIcon = createIconFromPng(g_app.manifest.avatarPath, 16);
-  windowClass.hIcon = g_app.icon;
-  windowClass.hIconSm = g_app.smallIcon;
+  g_app.icon = createIconFromPng(g_app.pet->manifest.avatarPath, 32);
+  g_app.smallIcon = createIconFromPng(g_app.pet->manifest.avatarPath, 16);
+  windowClass.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
   if (!RegisterClassExW(&windowClass)) return 1;
 
-  g_app.window = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST |
-                                     WS_EX_NOACTIVATE,
-                                 windowClass.lpszClassName, L"Codex Pet", WS_POPUP, position.x,
-                                 position.y, width, height, nullptr, nullptr, instance, nullptr);
+  DWORD windowStyle = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+  if (g_app.config.alwaysOnTop) windowStyle |= WS_EX_TOPMOST;
+  g_app.window =
+      CreateWindowExW(windowStyle, windowClass.lpszClassName, L"Codex Pet", WS_POPUP, position.x,
+                      position.y, width, height, nullptr, nullptr, instance, nullptr);
   if (!g_app.window) return 1;
+  SendMessageW(g_app.window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(g_app.icon));
+  SendMessageW(g_app.window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(g_app.smallIcon));
   if (getDpiForWindow) {
     UINT dpi = getDpiForWindow(g_app.window);
     PETLOG("pet: window dpi %u\n", dpi);
-    if (dpi >= 96) g_app.dpiScale = static_cast<float>(dpi) / 96.0f;
+    if (dpi) g_app.dpiScale = static_cast<float>(dpi) / USER_DEFAULT_SCREEN_DPI;
   }
   width = scaledWidth(g_app.config.scale);
   height = scaledHeight(g_app.config.scale);
@@ -1447,40 +1630,81 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     return 1;
   }
   g_app.dotTexture = createDotTexture(g_app.renderer);
-  if (!g_app.player.load(g_app.renderer, g_app.manifest, g_app.config.form)) {
-    MessageBoxW(nullptr, L"无法加载 Spine 模型。", L"Codex Pet", MB_ICONERROR);
-    return 1;
+  if (!g_app.pet->player.load(g_app.renderer, g_app.pet->manifest, g_app.config.form)) {
+    bool recovered = false;
+    for (const auto& op : g_app.operators) {
+      if (op.id == id || !requested.empty()) continue;
+      auto next = prepareOperator(op.id, g_app.config, true);
+      if (next) {
+        g_app.pet = std::move(next);
+        recovered = true;
+        break;
+      }
+    }
+    if (!recovered) {
+      MessageBoxW(nullptr, L"无法加载 Spine 模型。", L"Codex Pet", MB_ICONERROR);
+      return 1;
+    }
+    width = scaledWidth(g_app.config.scale);
   }
-  g_app.stateMachine.reset(g_app.config.form, g_app.config.baseState, g_app.config.battleState);
-  g_app.player.setOnIdle([] { g_app.stateMachine.markIdle(); });
+  g_app.pet->reset(g_app.config);
+  g_app.pet->player.setOnIdle([] { g_app.pet->stateMachine.markIdle(); });
   refreshLayout();
   g_app.card.create(instance, g_app.window);
-  applyViewportSize();
-  g_app.player.play(g_app.stateMachine.idlePlan());
-  SetWindowPos(g_app.window, HWND_TOPMOST, position.x, position.y, width, height, SWP_NOACTIVATE);
+  if (!applyViewportSize()) {
+    MessageBoxW(nullptr, L"无法创建渲染目标。", L"Codex Pet", MB_ICONERROR);
+    return 1;
+  }
+  g_app.pet->player.play(g_app.pet->stateMachine.idlePlan());
+  g_app.pet->player.update(0);
+  SetWindowPos(g_app.window, nullptr, position.x, position.y, width, height,
+               SWP_NOZORDER | SWP_NOACTIVATE);
   PETLOG("pet: dpi=%.2f size=%dx%d\n", g_app.dpiScale, width, height);
   renderFrame();
 
-  NOTIFYICONDATAW tray{};
-  tray.cbSize = sizeof(tray);
-  tray.hWnd = g_app.window;
-  tray.uID = kTrayId;
-  tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-  tray.uCallbackMessage = kTrayMessage;
-  tray.hIcon = g_app.icon ? g_app.icon : LoadIconW(nullptr, IDI_APPLICATION);
-  wcsncpy(tray.szTip, L"予愿安洁莉娜 · Codex Pet", 127);
-  tray.szTip[127] = L'\0';
-  Shell_NotifyIconW(NIM_ADD, &tray);
-
+  if (windowFrames) {
+    // Exercise the actual DXGI path without showing windows or attaching to live conversations.
+    std::vector<double> times;
+    timeBeginPeriod(1);
+    double start = nowMilliseconds();
+    for (int i = 0; i < windowFrames; ++i) {
+      auto due = start + i * kFrameIntervalMs;
+      for (;;) {
+        auto wait = due - nowMilliseconds();
+        if (wait <= 0) break;
+        MsgWaitForMultipleObjectsEx(0, nullptr, DWORD(wait) + 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        MSG event{};
+        while (PeekMessageW(&event, nullptr, 0, 0, PM_REMOVE)) {
+          TranslateMessage(&event);
+          DispatchMessageW(&event);
+        }
+      }
+      auto before = nowMilliseconds();
+      g_app.pet->player.update(1.f / 60);
+      renderFrame();
+      times.push_back(nowMilliseconds() - before);
+    }
+    timeEndPeriod(1);
+    const double elapsed = nowMilliseconds() - start;
+    std::sort(times.begin(), times.end());
+    printf("DXGI %dx%d frames=%d fps=%.2f p50=%.3fms p95=%.3fms\n", width, height, windowFrames,
+           (windowFrames - 1) * 1000 / elapsed, times[times.size() / 2],
+           times[times.size() * 95 / 100]);
+    DestroyWindow(g_app.window);
+    CloseHandle(mutex);
+    return 0;
+  }
+  saveConfig();
+  updateTrayIcon(NIM_ADD);
   g_app.codexRunning = isCodexRunning();
   if (g_app.codexRunning) {
     ShowWindow(g_app.window, SW_SHOWNOACTIVATE);
   }
   updateFrameTimer();
+  g_app.sessionWatcher.start(
+      [window = g_app.window] { PostMessageW(window, kSessionsChanged, 0, 0); });
   SetTimer(g_app.window, kTimerWatch, 2000, nullptr);
-  SetTimer(g_app.window, kTimerSession, 700, nullptr);
-  timeBeginPeriod(1);
-
+  SetTimer(g_app.window, kTimerLayout, 1200, nullptr);
   MSG message{};
   while (!g_app.quitting) {
     DWORD timeout = INFINITE;
@@ -1509,11 +1733,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
 #endif
-    g_app.player.update(delta);
+    g_app.pet->player.update(delta);
     renderFrame();
     {
       static double lastFollow = 0.0;
-      if (now - lastFollow > 80.0) {
+      if (g_app.card.visible() && now - lastFollow > 32.0) {
         lastFollow = now;
         followCard();
       }
@@ -1536,13 +1760,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     g_app.nextFrameMs += kFrameIntervalMs;
     if (g_app.nextFrameMs <= now) g_app.nextFrameMs = now + kFrameIntervalMs;
   }
-  timeEndPeriod(1);
+  if (g_app.frameTimerRunning) timeEndPeriod(1);
+  g_app.sessionWatcher.stop();
+  if (g_app.loading.valid()) g_app.loading = {};
   NOTIFYICONDATAW removeTray{};
   removeTray.cbSize = sizeof(removeTray);
   removeTray.hWnd = g_app.window;
   removeTray.uID = kTrayId;
   Shell_NotifyIconW(NIM_DELETE, &removeTray);
-  g_app.player.shutdown();
+  g_app.pet->player.shutdown();
   g_app.renderer.shutdown();
   if (g_app.icon) DestroyIcon(g_app.icon);
   if (g_app.smallIcon) DestroyIcon(g_app.smallIcon);

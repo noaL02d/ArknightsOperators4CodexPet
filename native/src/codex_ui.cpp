@@ -20,6 +20,18 @@
 
 namespace {
 
+class AutomationApartment {
+ public:
+  ~AutomationApartment() {
+    if (SUCCEEDED(result_)) CoUninitialize();
+  }
+
+  bool ready() const { return SUCCEEDED(result_); }
+
+ private:
+  HRESULT result_ = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+};
+
 template <typename T>
 class ComPtr {
  public:
@@ -468,23 +480,20 @@ bool codexUiSubmit(const PendingRequest& request, const std::vector<QuestionAnsw
     return false;
   }
 
-  const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-  const bool uninitialize = SUCCEEDED(com);
-  if (FAILED(com) && com != RPC_E_CHANGED_MODE) {
+  AutomationApartment apartment;
+  if (!apartment.ready()) {
     result.message = L"无法初始化 Windows UI Automation";
     return false;
   }
 
   ComPtr<IUIAutomation> automation;
   if (!initializeAutomation(automation)) {
-    if (uninitialize) CoUninitialize();
     result.message = L"无法创建 Windows UI Automation";
     return false;
   }
 
   HWND mainWindow = findCodexWindow();
   if (!mainWindow) {
-    if (uninitialize) CoUninitialize();
     result.message = L"未找到 Codex 桌面窗口";
     return false;
   }
@@ -493,21 +502,22 @@ bool codexUiSubmit(const PendingRequest& request, const std::vector<QuestionAnsw
   HWND renderer = findRendererWindow(mainWindow);
   ComPtr<IUIAutomationElement> root;
   if (FAILED(automation->ElementFromHandle(renderer, root.put())) || !root) {
-    if (uninitialize) CoUninitialize();
     result.message = L"无法读取 Codex 窗口内容";
     return false;
   }
   RECT rootRect{};
   root->get_CurrentBoundingRectangle(&rootRect);
 
-  openThread(request.threadId);
+  if (!openThread(request.threadId)) {
+    result.message = L"无法打开 Codex 目标会话";
+    return false;
+  }
   sleepMs(650);
   SetForegroundWindow(mainWindow);
   sleepMs(150);
   root.reset();
   renderer = findRendererWindow(mainWindow);
   if (!renderer || FAILED(automation->ElementFromHandle(renderer, root.put())) || !root) {
-    if (uninitialize) CoUninitialize();
     result.message = L"无法切换到 Codex 目标会话";
     return false;
   }
@@ -524,7 +534,6 @@ bool codexUiSubmit(const PendingRequest& request, const std::vector<QuestionAnsw
         (root->get_CurrentBoundingRectangle(&rootRect),
          !waitForQuestion(automation.get(), root.get(), request.questions.front(), 5000, elements, option,
                           rootRect))) {
-      if (uninitialize) CoUninitialize();
       result.message = L"未找到 Codex 询问面板，请打开会话确认";
       return false;
     }
@@ -538,7 +547,6 @@ bool codexUiSubmit(const PendingRequest& request, const std::vector<QuestionAnsw
     option = nullptr;
     if (!waitForQuestion(automation.get(), root.get(), question, 5000, elements, option,
                          rootRect)) {
-      if (uninitialize) CoUninitialize();
       result.message = L"Codex 当前问题与卡片不一致，请打开会话确认";
       return false;
     }
@@ -593,7 +601,6 @@ bool codexUiSubmit(const PendingRequest& request, const std::vector<QuestionAnsw
       }
     }
     if (!selected) {
-      if (uninitialize) CoUninitialize();
       result.message = L"无法操作 Codex 询问选项";
       return false;
     }
@@ -624,45 +631,38 @@ bool codexUiSubmit(const PendingRequest& request, const std::vector<QuestionAnsw
         sentFinal = true;
         continue;
       }
-      if (uninitialize) CoUninitialize();
       result.message = L"未找到 Codex 的提交按钮";
       return false;
     } else {
-      if (uninitialize) CoUninitialize();
       result.message = L"未找到 Codex 的下一题按钮";
       return false;
     }
   }
 
   if (!sentFinal) {
-    if (uninitialize) CoUninitialize();
     result.message = L"未完成 Codex 询问提交";
     return false;
   }
-  if (uninitialize) CoUninitialize();
   result.ok = true;
   result.message = L"已提交回答";
   return true;
 }
 
 std::string codexUiDump() {
-  const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-  const bool uninitialize = SUCCEEDED(com);
+  AutomationApartment apartment;
+  if (!apartment.ready()) return "COM initialization failed\n";
   std::string output;
   ComPtr<IUIAutomation> automation;
   if (!initializeAutomation(automation)) {
-    if (uninitialize) CoUninitialize();
     return "UIA initialization failed\n";
   }
   HWND mainWindow = findCodexWindow();
   if (!mainWindow) {
-    if (uninitialize) CoUninitialize();
     return "ChatGPT window not found\n";
   }
   HWND renderer = findRendererWindow(mainWindow);
   ComPtr<IUIAutomationElement> root;
   if (FAILED(automation->ElementFromHandle(renderer, root.put())) || !root) {
-    if (uninitialize) CoUninitialize();
     return "UIA root not found\n";
   }
   std::vector<UiElement> elements;
@@ -681,22 +681,19 @@ std::string codexUiDump() {
                   narrow(element.name).c_str());
     output += line;
   }
-  if (uninitialize) CoUninitialize();
   return output;
 }
 
 bool codexUiPlanAction(const PendingPlan& plan, const std::string& revision,
                        bool implement, CodexUiResult& result) {
   result = {};
-  const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-  const bool uninitialize = SUCCEEDED(com);
-  if (FAILED(com) && com != RPC_E_CHANGED_MODE) {
+  AutomationApartment apartment;
+  if (!apartment.ready()) {
     result.message = L"无法初始化 UI Automation";
     return false;
   }
   ComPtr<IUIAutomation> automation;
   if (!initializeAutomation(automation) || !openThread(plan.threadId)) {
-    if (uninitialize) CoUninitialize();
     result.message = L"无法打开计划所在会话";
     return false;
   }
@@ -705,7 +702,6 @@ bool codexUiPlanAction(const PendingPlan& plan, const std::string& revision,
   HWND renderer = mainWindow ? findRendererWindow(mainWindow) : nullptr;
   ComPtr<IUIAutomationElement> root;
   if (!renderer || FAILED(automation->ElementFromHandle(renderer, root.put())) || !root) {
-    if (uninitialize) CoUninitialize();
     result.message = L"无法读取 Codex 会话界面";
     return false;
   }
@@ -723,7 +719,6 @@ bool codexUiPlanAction(const PendingPlan& plan, const std::string& revision,
     }
     if (!action || !clickElement(action->element.get())) {
       result.message = L"未找到 Codex 的实施入口，已打开原会话，请在那里点击实施计划";
-      if (uninitialize) CoUninitialize();
       return false;
     }
     result.ok = true;
@@ -731,7 +726,6 @@ bool codexUiPlanAction(const PendingPlan& plan, const std::string& revision,
   } else {
     if (revision.empty()) {
       result.message = L"请输入修改意见";
-      if (uninitialize) CoUninitialize();
       return false;
     }
     bool planMode = false;
@@ -747,7 +741,6 @@ bool codexUiPlanAction(const PendingPlan& plan, const std::string& revision,
     if (!planMode || !composer ||
         !setElementText(composer->element.get(), widen(revision))) {
       result.message = L"无法确认计划模式或填写修改意见，已打开原会话";
-      if (uninitialize) CoUninitialize();
       return false;
     }
     sleepMs(150);
@@ -763,12 +756,10 @@ bool codexUiPlanAction(const PendingPlan& plan, const std::string& revision,
     }
     if (!send || !clickElement(send->element.get())) {
       result.message = L"修改意见已填入 Codex，请在原会话确认发送";
-      if (uninitialize) CoUninitialize();
       return false;
     }
     result.ok = true;
     result.message = L"已发送修改意见";
   }
-  if (uninitialize) CoUninitialize();
   return true;
 }

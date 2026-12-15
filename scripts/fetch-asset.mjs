@@ -1,5 +1,6 @@
-import { mkdir, writeFile, readFile } from 'node:fs/promises';
-import { readdirSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -11,6 +12,7 @@ const getArg = (name, fallback) => {
 };
 
 const id = getArg('id', 'char_1015_aglna2');
+if (!/^[\w#-]{1,120}$/.test(id)) throw Error('Invalid operator id');
 const assetBase = 'https://torappu.prts.wiki/assets/char_spine';
 const operatorDir = path.join(root, 'public/assets/operators', id);
 
@@ -63,54 +65,12 @@ async function main() {
     await download(avatarUrl, path.join(operatorDir, 'avatar.png'));
   }
 
-  // Sanity-check the animation names we rely on.
-  const want = [
-    'Relax',
-    'Sit',
-    'Sleep',
-    'Move',
-    'Interact',
-    'Idle',
-    'Attack',
-    'Start',
-    'Start_2',
-    'Skill_2_Begin',
-    'Skill_3_Begin',
-    'Skill_3_Restart_Begin',
-    'Die',
-    'Skill_1_Die',
-    'Skill_1_End',
-    'Skill_1_Idle',
-    'Skill_1_Loop',
-    'Skill_2_Die',
-    'Skill_2_End',
-    'Skill_2_Idle',
-    'Skill_2_Loop',
-    'Skill_2_Begin',
-    'Skill_2_Takeoff_Begin',
-    'Skill_2_Takeoff_End',
-    'Skill_2_Takeoff_Loop',
-    'Skill_3_Die',
-    'Skill_3_End',
-    'Skill_3_Idle',
-    'Skill_3_Loop',
-    'Skill_3_Combat',
-    'Skill_3_Move',
-  ];
-  const text = [];
-  for (const kind of ['build', 'front']) {
-    try {
-      const files = readdirSync(path.join(operatorDir, 'spine', kind));
-      for (const f of files.filter((x) => x.endsWith('.skel'))) {
-        const buf = await readFile(path.join(operatorDir, 'spine', kind, f));
-        text.push(buf.toString('latin1'));
-      }
-    } catch {}
-  }
-  const all = text.join('\n');
-  const missing = want.filter((n) => !all.includes(n));
-  if (missing.length) console.warn('missing expected animation names:', missing.join(', '));
-  else console.log('all expected animation names present');
+  const exe = path.join(root,'native/build/ArknightsPet.exe');
+  if (existsSync(exe)) {
+    const result = spawnSync(process.execPath,[path.join(root,'scripts/operator-template.mjs'),
+      '--id',id,'--name',meta.name || id],{stdio:'inherit'});
+    if (result.status !== 0) throw Error('Check the generated manifest and model files');
+  } else console.log('Build the console executable, then run node scripts/operator-template.mjs --id '+id);
 }
 
 main().catch((err) => {

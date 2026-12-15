@@ -1,4 +1,5 @@
 {
+  "version": 2,
   "id": "char_1015_aglna2",
   "name": "予愿安洁莉娜",
   "avatar": "avatar.png",
@@ -53,11 +54,24 @@
       "skill3Begin": "Skill_3_Begin"
     }
   },
-  "transitions": {
-    "base/sitIdle>base/interact": { "x": -23, "y": -168 }
+  "behavior": {
+    "default": { "draggable": false },
+    "skill1": { "enter": ["start2"], "enterForm": ["start2"], "draggable": false },
+    "skill2": {
+      "enter": ["start2Begin"], "enterForm": ["start2Begin"],
+      "lift": ["skill2TakeoffBegin"], "move": "skill2TakeoffLoop",
+      "land": ["skill2TakeoffEnd", "skill2Begin"]
+    },
+    "skill3": {
+      "enter": ["start3Begin"], "enterForm": ["start", "restart3"],
+      "click": ["skill3Loop", "skill3Combat"], "move": "skill3Move"
+    }
   },
-  "rootBone": "F_All",
-  "rootClamp": 80,
+  "anchors": {
+    "hip": "F_Hip",
+    "body": ["F_Body_A", "F_Body_B", "F_Body_C", "F_Body_D", "F_Body_E", "F_Body_F", "F_Body_G", "F_Body_H"]
+  },
+  "transitions": {},
   "referenceHeight": 640,
   "referenceWidth": 650,
   "codexPet": {

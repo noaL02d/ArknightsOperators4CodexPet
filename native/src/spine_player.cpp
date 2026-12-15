@@ -23,11 +23,12 @@ class DirectTextureLoader : public spine::TextureLoader {
       return;
     }
     Texture2D* texture = renderer_.createTexture(rgba.data(), width, height);
-    PETLOG("pet: texture %s %dx%d -> %p\n", path.buffer(), width, height, static_cast<void*>(texture));
+    PETLOG("pet: texture %s %dx%d -> %p\n", path.buffer(), width, height,
+           static_cast<void*>(texture));
     if (texture) page.setRendererObject(texture);
   }
 
-  void unload(void*) override {}
+  void unload(void* texture) override { renderer_.dropTexture(static_cast<Texture2D*>(texture)); }
 
  private:
   Renderer& renderer_;
@@ -41,139 +42,67 @@ struct Bounds {
   bool valid() const { return maxX >= minX && maxY >= minY; }
 };
 
-Bounds computeBounds(spine::Skeleton& skeleton, const char* nameFilter = nullptr) {
+Bounds measure(spine::Skeleton& skeleton, const std::vector<int>& indices, std::vector<float>& v) {
   Bounds bounds;
-  size_t capacity = 0;
-  std::vector<float> vertices;
-  auto& drawOrder = skeleton.getDrawOrder();
-  for (size_t i = 0; i < drawOrder.size(); ++i) {
-    spine::Slot* slot = drawOrder[i];
-    if (!slot->getBone().isActive()) continue;
-    if (nameFilter && std::string(slot->getData().getName().buffer()).find(nameFilter) ==
-                          std::string::npos) {
-      continue;
-    }
-    spine::Attachment* attachment = slot->getAttachment();
-    if (!attachment) continue;
-    size_t length = 0;
+  auto& slots = skeleton.getSlots();
+  for (auto i : indices) {
+    auto* slot = slots[i];
+    auto* attachment = slot->getAttachment();
+    if (!attachment || !slot->getBone().isActive() || slot->getColor().a <= 0) continue;
     if (attachment->getRTTI().instanceOf(spine::RegionAttachment::rtti)) {
-      length = 8;
-      if (capacity < length) {
-        capacity = length;
-        vertices.resize(capacity);
-      }
-      auto* region = static_cast<spine::RegionAttachment*>(attachment);
-      region->computeWorldVertices(slot->getBone(), vertices.data(), 0, 2);
+      v.resize(8);
+      static_cast<spine::RegionAttachment*>(attachment)
+          ->computeWorldVertices(slot->getBone(), v.data(), 0, 2);
     } else if (attachment->getRTTI().instanceOf(spine::MeshAttachment::rtti)) {
       auto* mesh = static_cast<spine::MeshAttachment*>(attachment);
-      length = mesh->getWorldVerticesLength();
-      if (capacity < length) {
-        capacity = length;
-        vertices.resize(capacity);
-      }
-      mesh->computeWorldVertices(*slot, 0, length, vertices.data(), 0, 2);
-    } else {
+      v.resize(mesh->getWorldVerticesLength());
+      if (!v.empty()) mesh->computeWorldVertices(*slot, 0, v.size(), v.data(), 0, 2);
+    } else
       continue;
-    }
-    for (size_t v = 0; v + 1 < length; v += 2) {
-      bounds.minX = std::min(bounds.minX, vertices[v]);
-      bounds.minY = std::min(bounds.minY, vertices[v + 1]);
-      bounds.maxX = std::max(bounds.maxX, vertices[v]);
-      bounds.maxY = std::max(bounds.maxY, vertices[v + 1]);
+    for (size_t k = 0; k + 1 < v.size(); k += 2) {
+      bounds.minX = std::min(bounds.minX, v[k]);
+      bounds.minY = std::min(bounds.minY, v[k + 1]);
+      bounds.maxX = std::max(bounds.maxX, v[k]);
+      bounds.maxY = std::max(bounds.maxY, v[k + 1]);
     }
   }
   return bounds;
 }
 
-const char* const kIdleKeys[2][4] = {
-    {"standIdle", "sitIdle", "lieIdle", nullptr},
-    {"idle", "skill1Idle", "skill2Idle", "skill3Idle"},
-};
-
-const char* fallbackAnchorKey(const std::string& anim) {
-  if (anim == "move" || anim == "interact") return "standIdle";
-  if (anim == "attack" || anim == "start" || anim == "die") return "idle";
-  if (anim == "start2") return "skill1Idle";
-  if (anim == "skill1Die" || anim == "skill1End" || anim == "skill1Loop") return "skill1Idle";
-  if (anim == "start2Begin" || anim == "skill2Begin" || anim == "skill2TakeoffBegin" ||
-      anim == "skill2TakeoffEnd" || anim == "skill2TakeoffLoop" || anim == "skill2Loop" ||
-      anim == "skill2End" || anim == "skill2Die") {
-    return "skill2Idle";
+// Verify the two length-prefixed header strings before handing data to the 3.8 reader.
+bool compatible(const std::vector<unsigned char>& bytes) {
+  size_t at = 0;
+  for (int i = 0; i < 2; ++i) {
+    size_t n = 0;
+    for (int shift = 0;; shift += 7) {
+      if (shift > 28 || at >= bytes.size()) return false;
+      unsigned char b = bytes[at++];
+      n |= size_t(b & 127) << shift;
+      if (!(b & 128)) break;
+    }
+    if (n) --n;
+    if (n > bytes.size() - at) return false;
+    if (i && (n < 5 || memcmp(bytes.data() + at, "3.8.", 4))) return false;
+    at += n;
   }
-  if (anim == "start3Begin" || anim == "restart3" || anim == "skill3Die" || anim == "skill3End" ||
-      anim == "skill3Loop" || anim == "skill3Combat" || anim == "skill3Move") {
-    return "skill3Idle";
-  }
-  return nullptr;
+  return at + 32 < bytes.size();
 }
 
-spine::BlendMode blendForSlot(spine::Slot* slot) {
-  return slot->getData().getBlendMode();
+// All poses use the same world canvas, with (0,0) at ground level.
+// Reserve space below the alignment line for dangling legs in seated poses.
+constexpr float kHipHeight = .36f;
+constexpr unsigned char kHead = 1, kEar = 2;
+
+void limitRoot(spine::Bone* root, float limit) {
+  if (!root) return;
+  const float x = root->getData().getX(), y = root->getData().getY();
+  root->setX(std::clamp(root->getX(), x - limit, x + limit));
+  root->setY(std::clamp(root->getY(), y - limit, y + limit));
 }
+
+spine::BlendMode blendForSlot(spine::Slot* slot) { return slot->getData().getBlendMode(); }
 
 }  // namespace
-
-LayoutTransition parseLayoutTransition(const mini::Json& json, LayoutTransition defaults) {
-  auto number = [&](const char* key, float fallback) {
-    const mini::Json* value = json.find(key);
-    float result = value ? static_cast<float>(value->asNumber(fallback)) : fallback;
-    return std::isfinite(result) ? result : fallback;
-  };
-  return {std::max(0.0f, number("mix", defaults.mix)),
-          number("x", defaults.x), number("y", defaults.y)};
-}
-
-bool loadOperatorManifest(const std::wstring& assetRoot, const std::string& id,
-                          OperatorManifest& out) {
-  out = OperatorManifest();
-  out.id = id;
-  std::wstring directory = assetRoot + L"\\operators\\" + widen(id);
-  std::string text;
-  if (!readFileText(directory + L"\\pet.json", text)) return false;
-  mini::Json root;
-  if (!mini::parseJson(text, root)) return false;
-  out.directory = directory;
-  out.name = root.find("name") ? root.find("name")->asText(id) : id;
-  out.rootBone = root.find("rootBone") ? root.find("rootBone")->asText("F_All") : "F_All";
-  out.rootClamp = static_cast<float>(root.find("rootClamp") ? root.find("rootClamp")->asNumber(80) : 80);
-  out.referenceHeight = static_cast<float>(
-      root.find("referenceHeight") ? root.find("referenceHeight")->asNumber(520) : 520);
-  out.referenceWidth = static_cast<float>(
-      root.find("referenceWidth") ? root.find("referenceWidth")->asNumber(600) : 600);
-  if (const auto* transitions = root.find("transitions");
-      transitions && transitions->type == mini::Json::Type::Object) {
-    for (const auto& entry : transitions->fields) {
-      if (entry.second.type == mini::Json::Type::Object) {
-        out.transitions.emplace(entry.first, parseLayoutTransition(entry.second));
-      }
-    }
-  }
-  if (const mini::Json* avatar = root.find("avatar")) {
-    out.avatarPath = directory + L"\\" + widen(avatar->asText());
-  }
-  const mini::Json* models = root.find("models");
-  const mini::Json* animations = root.find("animations");
-  if (!models || !animations) return false;
-  const char* names[2] = {"base", "battle"};
-  for (int i = 0; i < 2; ++i) {
-    const mini::Json* model = models->find(names[i]);
-    if (!model) return false;
-    const mini::Json* skel = model->find("skel");
-    const mini::Json* atlas = model->find("atlas");
-    if (!skel || !atlas) return false;
-    out.skelPath[i] = directory + L"\\" + widen(skel->asText());
-    out.atlasPath[i] = directory + L"\\" + widen(atlas->asText());
-    const mini::Json* anims = animations->find(names[i]);
-    if (!anims || anims->type != mini::Json::Type::Object) return false;
-    for (const auto& entry : anims->fields) {
-      if (entry.second.type == mini::Json::Type::String) {
-        out.animations[i][entry.first] = entry.second.text;
-      }
-    }
-  }
-  out.valid = true;
-  return true;
-}
 
 SpinePlayer::~SpinePlayer() { shutdown(); }
 
@@ -208,20 +137,20 @@ void SpinePlayer::shutdown() {
   ready_ = false;
 }
 
-bool SpinePlayer::loadModel(Renderer& renderer, const OperatorManifest& manifest, int formIndex,
+bool SpinePlayer::loadModel(Renderer& renderer, OperatorManifest& manifest, int formIndex,
                             Model& out) {
   std::string atlasText;
   if (!readFileText(manifest.atlasPath[formIndex], atlasText)) {
     PETLOG("pet: cannot read atlas %ls\n", manifest.atlasPath[formIndex].c_str());
     return false;
   }
-  auto* loader = new DirectTextureLoader(renderer);
+  out.loader = std::make_unique<DirectTextureLoader>(renderer);
   std::wstring atlasDirectory = manifest.atlasPath[formIndex];
   size_t slash = atlasDirectory.find_last_of(L"\\/");
   if (slash != std::wstring::npos) atlasDirectory.resize(slash);
   std::string directory = narrow(atlasDirectory);
   out.atlas = new spine::Atlas(atlasText.c_str(), static_cast<int>(atlasText.size()),
-                               directory.c_str(), loader, true);
+                               directory.c_str(), out.loader.get(), true);
   out.texture = nullptr;
   auto& pages = out.atlas->getPages();
   if (!pages.size()) {
@@ -229,14 +158,20 @@ bool SpinePlayer::loadModel(Renderer& renderer, const OperatorManifest& manifest
     return false;
   }
   out.texture = static_cast<Texture2D*>(pages[0]->getRendererObject());
-  if (!out.texture) {
-    PETLOG("pet: atlas page has no texture\n");
-    return false;
-  }
+  for (size_t p = 0; p < pages.size(); ++p)
+    if (!pages[p]->getRendererObject()) {
+      PETLOG("pet: atlas page has no texture\n");
+      return false;
+    }
 
   std::vector<unsigned char> binary;
   if (!readFileBytes(manifest.skelPath[formIndex], binary)) {
     PETLOG("pet: cannot read skeleton %ls\n", manifest.skelPath[formIndex].c_str());
+    return false;
+  }
+  if (!compatible(binary)) {
+    fprintf(stderr, "Invalid skeleton or unsupported Spine version: %ls\n",
+            manifest.skelPath[formIndex].c_str());
     return false;
   }
   spine::SkeletonBinary reader(new spine::AtlasAttachmentLoader(out.atlas), true);
@@ -256,74 +191,95 @@ bool SpinePlayer::loadModel(Renderer& renderer, const OperatorManifest& manifest
            slots.size(), counts[0], counts[1], counts[2], counts[3]);
   }
 
-  for (int i = 0; i < 4; ++i) {
-    const char* key = kIdleKeys[formIndex][i];
-    if (!key) break;
-    auto it = manifest.animations[formIndex].find(key);
-    if (it == manifest.animations[formIndex].end()) continue;
-    const char* animation = out.data->findAnimation(it->second.c_str()) ? it->second.c_str() : nullptr;
-    if (!animation) continue;
-    spine::Skeleton skeleton(out.data);
-    spine::AnimationStateData stateData(out.data);
-    spine::AnimationState state(&stateData);
-    state.setAnimation(0, animation, false);
-    state.update(0.3f);
-    state.apply(skeleton);
-    skeleton.updateWorldTransform();
-    Bounds bounds = computeBounds(skeleton);
-    if (bounds.valid()) {
-      Anchor anchor;
-      anchor.x = bounds.minX + (bounds.maxX - bounds.minX) * 0.5f;
-      anchor.y = bounds.minY;
-      out.anchors[key] = anchor;
-      Bounds head = computeBounds(skeleton, "Head");
-      if (!head.valid()) head = bounds;
-      Anchor topRight;
-      topRight.x = head.maxX - 2.0f;
-      topRight.y = head.maxY - 2.0f;
-      out.boxesTopRight[key] = topRight;
-      Anchor center;
-      center.x = (head.minX + head.maxX) * 0.5f;
-      center.y = head.maxY;
-      out.headCenters[key] = center;
-      Bounds ears = computeBounds(skeleton, "Ear");
-      Anchor line;
-      line.x = center.x;
-      line.y = ears.valid() ? ears.maxY : head.maxY;
-      {
-        float sumX = line.x;
-        float maxEarY = line.y;
-        int samples = 1;
-        spine::Skeleton probe(out.data);
-        spine::AnimationStateData probeData(out.data);
-        spine::AnimationState probeState(&probeData);
-        probeState.setAnimation(0, animation, true);
-        for (int step = 0; step < 30; ++step) {
-          probeState.update(0.1f);
-          probeState.apply(probe);
-          probe.updateWorldTransform();
-          Bounds probeHead = computeBounds(probe, "Head");
-          if (probeHead.valid()) {
-            sumX += (probeHead.minX + probeHead.maxX) * 0.5f;
-            ++samples;
-          }
-          Bounds probeEars = computeBounds(probe, "Ear");
-          if (probeEars.valid()) maxEarY = std::max(maxEarY, probeEars.maxY);
-        }
-        line.x = sumX / static_cast<float>(samples);
-        line.y = maxEarY;
-        PETLOG("pet: idle line %s centerX=%.1f earTop=%.1f\n", key, line.x, line.y);
+  std::vector<std::string> clips;
+  auto& animations = out.data->getAnimations();
+  for (size_t i = 0; i < animations.size(); ++i)
+    clips.emplace_back(animations[i]->getName().buffer());
+  const bool playable = resolveClips(manifest, formIndex, clips);
+  for (const auto& clip : clips) {
+    const auto& mapping = manifest.animations[formIndex];
+    if (std::none_of(mapping.begin(), mapping.end(), [&](auto& kv) { return kv.second == clip; }))
+      manifest.unmapped[formIndex].push_back(clip);
+  }
+  if (!playable) return true;
+  auto& slots = out.data->getSlots();
+  std::vector<int> all, head;
+  out.markers.resize(slots.size());
+  for (size_t i = 0; i < slots.size(); ++i) {
+    std::string name = slots[i]->getName().buffer();
+    auto matches = [&](const auto& names, const char* fallback) {
+      return names.empty() ? name.find(fallback) != std::string::npos
+                           : std::find(names.begin(), names.end(), name) != names.end();
+    };
+    if (matches(manifest.bodySlots, "Body") &&
+        (!manifest.bodySlots.empty() || name.find("Bag") == name.npos))
+      out.body.push_back(int(i));
+    if (matches(manifest.headSlots, "Head")) head.push_back(int(i));
+    if (matches(manifest.earSlots, "Ear")) out.markers[i] |= kEar;
+    all.push_back(int(i));
+  }
+  if (out.body.empty()) out.body = head.empty() ? all : head;
+  for (int i : head.empty() ? out.body : head) out.markers[i] |= kHead;
+
+  // Only independent base poses have distinct registration. Combat clips form
+  // one authored sequence, so they all inherit the first playable idle's offset.
+  const int first = manifest.caps.first(Form(formIndex));
+  const auto& idle = manifest.caps.idle[first];
+  const auto& names = manifest.animations[formIndex];
+  std::vector<float> buffer;
+  auto sample = [&](const std::string& name) {
+    auto* clip = out.data->findAnimation(name.c_str());
+    spine::Skeleton probe(out.data);
+    auto* hip = probe.findBone(manifest.hipBone.c_str());
+    auto* root = manifest.limitRoot ? probe.findBone(manifest.rootBone.c_str()) : nullptr;
+    spine::AnimationStateData data(out.data);
+    spine::AnimationState state(&data);
+    state.setAnimation(0, clip, false);
+    Anchor sum{};
+    int count = 0;
+    const int samples = std::clamp(int(clip->getDuration() * 12), 4, 40);
+    for (int n = 0; n < samples; ++n) {
+      if (n) state.update(clip->getDuration() / samples);
+      state.apply(probe);
+      limitRoot(root, manifest.rootClamp);
+      probe.updateWorldTransform();
+      if (hip && hip->isActive()) {
+        sum.x += hip->getWorldX();
+        sum.y += hip->getWorldY();
+      } else {
+        const auto b = measure(probe, out.body, buffer);
+        if (!b.valid()) continue;
+        sum.x += (b.minX + b.maxX) * .5f;
+        sum.y += (b.minY + b.maxY) * .5f;
       }
-      out.idleLines[key] = line;
+      ++count;
     }
+    return count ? Anchor{-sum.x / count, kHipHeight * manifest.referenceHeight - sum.y / count}
+                 : Anchor{};
+  };
+  std::map<std::string, Anchor> sampled;
+  for (const auto& [key, clip] : names) {
+    const auto& reference = formIndex ? names.at(idle) : clip;
+    auto [it, inserted] = sampled.try_emplace(reference);
+    if (inserted) it->second = sample(reference);
+    out.offsets[key] = it->second;
   }
   return true;
 }
 
-bool SpinePlayer::load(Renderer& renderer, const OperatorManifest& manifest, Form initialForm) {
+bool SpinePlayer::load(Renderer& renderer, OperatorManifest& manifest, Form initialForm) {
   manifest_ = &manifest;
-  if (!loadModel(renderer, manifest, 0, models_[0])) return false;
-  if (!loadModel(renderer, manifest, 1, models_[1])) return false;
+  manifest.caps = {};
+  manifest.unmapped[0].clear();
+  manifest.unmapped[1].clear();
+  for (int i = 0; i < 2; ++i)
+    if (!manifest.skelPath[i].empty() && !loadModel(renderer, manifest, i, models_[i]))
+      return false;
+  if (manifest.caps.first(initialForm) < 0) initialForm = Form(1 - int(initialForm));
+  if (manifest.caps.first(initialForm) < 0) {
+    fprintf(stderr, "No supported idle animation in %s\n", manifest.id.c_str());
+    return false;
+  }
   listener_.player = this;
   form_ = initialForm;
   setModel(initialForm);
@@ -334,6 +290,8 @@ bool SpinePlayer::load(Renderer& renderer, const OperatorManifest& manifest, For
 void SpinePlayer::setViewport(int widthPixels, int heightPixels, float dpiScale) {
   viewportWidth_ = std::max(1, widthPixels);
   viewportHeight_ = std::max(1, heightPixels);
+  positioned_ = false;
+  dpi_ = dpiScale;
   bottomMargin_ = 8.0f * dpiScale;
   zoom_ = (manifest_->referenceHeight * 1.08f) / static_cast<float>(viewportHeight_);
 }
@@ -346,6 +304,8 @@ void SpinePlayer::setModel(Form form) {
   if (skeleton_) delete skeleton_;
   skeleton_ = new spine::Skeleton(model.data);
   skeleton_->setToSetupPose();
+  root_ = manifest_->limitRoot ? skeleton_->findBone(manifest_->rootBone.c_str()) : nullptr;
+  hip_ = skeleton_->findBone(manifest_->hipBone.c_str());
   if (state_) delete state_;
   if (stateData_) delete stateData_;
   stateData_ = new spine::AnimationStateData(model.data);
@@ -353,45 +313,35 @@ void SpinePlayer::setModel(Form form) {
   state_->setListener(&listener_);
 }
 
-SpinePlayer::Anchor SpinePlayer::anchorFor(const Step& step) const {
-  const Model& model = models_[step.model == Form::Base ? 0 : 1];
-  auto it = model.anchors.find(step.anim);
-  if (it != model.anchors.end()) return it->second;
-  const char* fallback = fallbackAnchorKey(step.anim);
-  if (fallback) {
-    auto fallbackIt = model.anchors.find(fallback);
-    if (fallbackIt != model.anchors.end()) return fallbackIt->second;
-  }
-  return Anchor{};
-}
-
 void SpinePlayer::play(const PetPlan& plan) {
   if (!ready_ || !manifest_) return;
-  PetPlan filtered = plan;
-  filtered.steps.clear();
+  PetPlan filtered;
+  filtered.steps.reserve(plan.steps.size());
   for (const Step& step : plan.steps) {
     const auto& animations = manifest_->animations[step.model == Form::Base ? 0 : 1];
     if (animations.find(step.anim) != animations.end()) filtered.steps.push_back(step);
   }
-  if (filtered.steps.empty()) return;
+  if (filtered.steps.empty() || !filtered.steps.back().loop) return;
   plan_ = filtered;
   stepIndex_ = 0;
-  anchorBase_ = anchorFor(plan_.steps.back());
-  updateCamera();
   playStep(0);
 }
 
 void SpinePlayer::setLayout(PetLayout layout) {
   layout_ = std::move(layout);
-  if (!plan_.steps.empty()) updateCamera();
+  if (!plan_.steps.empty()) updatePlacement(true);
 }
 
-void SpinePlayer::updateCamera() {
-  auto layoutEntry = layout_.states.find(plan_.steps.back().anim);
-  anchorOffsetX_ = layoutEntry == layout_.states.end() ? 0.0f : layoutEntry->second.bodyX;
-  anchorOffsetY_ = layoutEntry == layout_.states.end() ? 0.0f : layoutEntry->second.bodyY;
-  targetAnchor_.x = (anchorBase_.x + anchorOffsetX_) * static_cast<float>(facing_);
-  targetAnchor_.y = anchorBase_.y + anchorOffsetY_;
+void SpinePlayer::updatePlacement(bool snap) {
+  placementDirty_ = true;
+  const auto& step = plan_.steps[stepIndex_];
+  auto entry = layout_.states.find(step.anim);
+  if (entry == layout_.states.end() && step.model == plan_.steps.back().model)
+    entry = layout_.states.find(plan_.steps.back().anim);
+  override_ = entry == layout_.states.end() ? LayoutState{} : entry->second;
+  const auto& offset = models_[int(step.model)].offsets.at(step.anim);
+  desiredOffset_ = {offset.x + override_.bodyX, offset.y + override_.bodyY};
+  startOffset_ = snap ? desiredOffset_ : bodyOffset_;
 }
 
 void SpinePlayer::playStep(int index) {
@@ -402,18 +352,22 @@ void SpinePlayer::playStep(int index) {
   };
   transition_ = LayoutTransition{};
   if (!currentAnimation_.empty()) {
-    const auto key = animationId(form_, currentAnimation_) + ">" + animationId(step.model, step.anim);
+    const auto key =
+        animationId(form_, currentAnimation_) + ">" + animationId(step.model, step.anim);
     auto pair = layout_.transitions.find(key);
     if (pair != layout_.transitions.end()) {
       transition_ = pair->second;
-    } else if (auto preset = manifest_->transitions.find(key); preset != manifest_->transitions.end()) {
+    } else if (auto preset = manifest_->transitions.find(key);
+               preset != manifest_->transitions.end()) {
       transition_ = preset->second;
     }
   }
   transitionStart_ = transitionOffset_;
   transitionElapsed_ = 0.0f;
   stepComplete_ = false;
+  const bool snap = currentAnimation_.empty() || step.model != form_;
   if (step.model != form_) setModel(step.model);
+  updatePlacement(snap);
   const auto& animations = manifest_->animations[step.model == Form::Base ? 0 : 1];
   auto it = animations.find(step.anim);
   if (it == animations.end()) return;
@@ -459,33 +413,79 @@ void SpinePlayer::update(float deltaSeconds) {
   const float dt = std::min(deltaSeconds, 0.05f);
   state_->update(dt);
   state_->apply(*skeleton_);
-  spine::Bone* bone = skeleton_->findBone(manifest_->rootBone.c_str());
-  if (bone) {
-    float clamp = manifest_->rootClamp;
-    float baseX = bone->getData().getX();
-    float baseY = bone->getData().getY();
-    bone->setX(std::max(baseX - clamp, std::min(baseX + clamp, bone->getX())));
-    bone->setY(std::max(baseY - clamp, std::min(baseY + clamp, bone->getY())));
+  limitRoot(root_, manifest_->rootClamp);
+  if (placementDirty_) {
+    transitionElapsed_ += dt;
+    const float t = transition_.mix > 0 ? std::min(1.f, transitionElapsed_ / transition_.mix) : 1.f;
+    // Match Spine's linear pose mix. Once complete, no tracking or recentering
+    // takes place, even when the animation loops.
+    bodyOffset_ = desiredOffset_;
+    transitionOffset_ = {transition_.x, transition_.y};
+    if (t < 1.f) {
+      bodyOffset_.x = startOffset_.x + (desiredOffset_.x - startOffset_.x) * t;
+      bodyOffset_.y = startOffset_.y + (desiredOffset_.y - startOffset_.y) * t;
+      const float blend = t * t * (3 - 2 * t);
+      transitionOffset_.x = transitionStart_.x + (transition_.x - transitionStart_.x) * blend;
+      transitionOffset_.y = transitionStart_.y + (transition_.y - transitionStart_.y) * blend;
+    }
+    skeleton_->setX((bodyOffset_.x + transitionOffset_.x) * facing_);
+    skeleton_->setY(bodyOffset_.y + transitionOffset_.y);
+    skeleton_->setScaleX(static_cast<float>(facing_));
+    placementDirty_ = t < 1.f;
   }
-  transitionElapsed_ += dt;
-  float blend = transition_.mix > 0.0f ? std::min(1.0f, transitionElapsed_ / transition_.mix) : 1.0f;
-  transitionOffset_.x = transitionStart_.x * (1.0f - blend) + transition_.x * blend;
-  transitionOffset_.y = transitionStart_.y * (1.0f - blend) + transition_.y * blend;
-  skeleton_->setX(transitionOffset_.x * static_cast<float>(facing_));
-  skeleton_->setY(transitionOffset_.y);
-  skeleton_->setScaleX(static_cast<float>(facing_));
   skeleton_->updateWorldTransform();
-  float lerp = std::min(1.0f, deltaSeconds * 9.0f);
-  cameraAnchor_.x += (targetAnchor_.x - cameraAnchor_.x) * lerp;
-  cameraAnchor_.y += (targetAnchor_.y - cameraAnchor_.y) * lerp;
+  markerDelta_ = dt;
+}
+
+void SpinePlayer::printPlacement() const {
+  float x, y;
+  worldToScreen(0, kHipHeight * manifest_->referenceHeight, x, y);
+  printf("anchor %.3f %.3f\n", x, y);
+  printf("offset %.3f %.3f\n", skeleton_->getX(), skeleton_->getY());
+  if (hip_) {
+    worldToScreen(hip_->getWorldX(), hip_->getWorldY(), x, y);
+    printf("hip %.3f %.3f\n", x, y);
+  }
+  std::vector<float> buffer;
+  const auto b = measure(*skeleton_, models_[int(form_)].body, buffer);
+  if (b.valid()) {
+    worldToScreen((b.minX + b.maxX) * .5f, (b.minY + b.maxY) * .5f, x, y);
+    printf("body %.2f %.2f\n", x, y);
+  }
+}
+
+void SpinePlayer::updateMarkers(float left, float right, float top, float earTop) {
+  if (left > right) {
+    if (positioned_) return;
+    worldToScreen(0, manifest_->referenceHeight * .74f, left, top);
+    right = left;
+  }
+  Anchor dot, card;
+  const float edge = facing_ > 0 ? right : left;
+  dot = {edge + facing_ * dpi_ * 14, top - dpi_ * 4};
+  card = {(left + right) * .5f, std::min(top, earTop)};
+  if (override_.hasDot) worldToScreen(override_.dotX * facing_, override_.dotY, dot.x, dot.y);
+  if (override_.hasCard) worldToScreen(override_.cardX * facing_, override_.cardY, card.x, card.y);
+  auto follow = [&](Anchor& p, Anchor next, float rate) {
+    if (!positioned_) {
+      p = next;
+      return;
+    }
+    const float t = 1 - std::exp(-markerDelta_ * rate);
+    if (std::abs(next.x - p.x) > dpi_) p.x += (next.x - p.x) * t;
+    if (std::abs(next.y - p.y) > dpi_) p.y += (next.y - p.y) * t;
+  };
+  follow(dot_, dot, 23);
+  follow(card_, card, 13);
+  positioned_ = true;
 }
 
 void SpinePlayer::render(Renderer& renderer) {
   if (!ready_ || !skeleton_ || !manifest_) return;
   const float width = static_cast<float>(viewportWidth_);
   const float height = static_cast<float>(viewportHeight_);
-  const float cameraX = cameraAnchor_.x;
-  const float cameraY = cameraAnchor_.y + zoom_ * height * 0.5f - zoom_ * bottomMargin_;
+  const float cameraX = 0.0f;
+  const float cameraY = zoom_ * height * 0.5f - zoom_ * bottomMargin_;
   screenLeft_ = FLT_MAX;
   screenTop_ = FLT_MAX;
   screenRight_ = -FLT_MAX;
@@ -494,35 +494,47 @@ void SpinePlayer::render(Renderer& renderer) {
   auto toScreenX = [&](float worldX) { return width * 0.5f + (worldX - cameraX) / zoom_; };
   auto toScreenY = [&](float worldY) { return height * 0.5f - (worldY - cameraY) / zoom_; };
 
-  struct ClipVertex {
-    float x, y, u, v;
-  };
-
-  std::vector<float> worldVertices;
-  std::vector<float> uvPairs;
-  std::vector<unsigned short> triangleList;
-  std::vector<Vertex> vertices;
-  std::vector<unsigned short> clippedIndices;
-  std::vector<ClipVertex> polygonIn;
-  std::vector<ClipVertex> polygonOut;
+  auto& worldVertices = worldVertices_;
+  float regionUV[8];
+  static const unsigned short quadIndices[] = {0, 1, 2, 2, 3, 0};
+  auto& vertices = vertices_;
+  auto& clippedIndices = clippedIndices_;
+  auto& polygonIn = polygonIn_;
+  auto& polygonOut = polygonOut_;
 
   const Model& model = models_[form_ == Form::Base ? 0 : 1];
   if (!model.texture) return;
 
-  hitTriangles_.clear();
-  auto recordTriangles = [&](const std::vector<Vertex>& verts, const unsigned short* indices,
-                             size_t count) {
-    for (size_t i = 0; i + 2 < count; i += 3) {
-      const Vertex& a = verts[indices[i]];
-      const Vertex& b = verts[indices[i + 1]];
-      const Vertex& c = verts[indices[i + 2]];
-      hitTriangles_.push_back(a.x);
-      hitTriangles_.push_back(a.y);
-      hitTriangles_.push_back(b.x);
-      hitTriangles_.push_back(b.y);
-      hitTriangles_.push_back(c.x);
-      hitTriangles_.push_back(c.y);
+  hitVertices_.clear();
+  hitIndices_.clear();
+  hitRanges_.clear();
+  // The attachment bounds are already needed for hit testing. Reuse them
+  // for the indicators instead of transforming head/ear meshes a second time.
+  float left = FLT_MAX, right = -FLT_MAX, top = FLT_MAX, earTop = FLT_MAX;
+  auto recordTriangles = [&](spine::Slot* slot, const std::vector<Vertex>& verts,
+                             const unsigned short* indices, size_t count) {
+    HitRange range{
+        hitVertices_.size(), hitIndices_.size(), count, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (const auto& v : verts) {
+      range.left = std::min(range.left, v.x);
+      range.right = std::max(range.right, v.x);
+      range.top = std::min(range.top, v.y);
+      range.bottom = std::max(range.bottom, v.y);
+      hitVertices_.push_back({v.x, v.y});
     }
+    hitIndices_.insert(hitIndices_.end(), indices, indices + count);
+    screenLeft_ = std::min(screenLeft_, range.left);
+    screenRight_ = std::max(screenRight_, range.right);
+    screenTop_ = std::min(screenTop_, range.top);
+    screenBottom_ = std::max(screenBottom_, range.bottom);
+    const auto marker = model.markers[slot->getData().getIndex()];
+    if (marker & kHead) {
+      left = std::min(left, range.left);
+      right = std::max(right, range.right);
+      top = std::min(top, range.top);
+    }
+    if (marker & kEar) earTop = std::min(earTop, range.top);
+    hitRanges_.push_back(range);
   };
 
   clipPolygon_.clear();
@@ -570,7 +582,8 @@ void SpinePlayer::render(Renderer& renderer) {
         const ClipVertex& current = polygonIn[i];
         const ClipVertex& previous = polygonIn[(i + size - 1) % size];
         float dc = ((bx - ax) * (current.y - ay) - (by - ay) * (current.x - ax)) * clipOrientation;
-        float dp = ((bx - ax) * (previous.y - ay) - (by - ay) * (previous.x - ax)) * clipOrientation;
+        float dp =
+            ((bx - ax) * (previous.y - ay) - (by - ay) * (previous.x - ax)) * clipOrientation;
         bool currentInside = dc >= -0.0001f;
         bool previousInside = dp >= -0.0001f;
         if (currentInside) {
@@ -605,10 +618,6 @@ void SpinePlayer::render(Renderer& renderer) {
       out.b = 0.0f;
       out.a = 0.0f;
       vertices.push_back(out);
-      screenLeft_ = std::min(screenLeft_, out.x);
-      screenRight_ = std::max(screenRight_, out.x);
-      screenTop_ = std::min(screenTop_, out.y);
-      screenBottom_ = std::max(screenBottom_, out.y);
     }
     for (size_t i = 1; i + 1 < polygonIn.size(); ++i) {
       clippedIndices.push_back(static_cast<unsigned short>(base));
@@ -646,18 +655,22 @@ void SpinePlayer::render(Renderer& renderer) {
       float b = slotColor.b;
       float a = slotColor.a;
       bool renderable = true;
+      auto* texture = model.texture;
+      const float* uvPairs = regionUV;
+      const unsigned short* indices = quadIndices;
+      size_t indexCount = 6;
       if (attachment->getRTTI().instanceOf(spine::RegionAttachment::rtti)) {
         auto* region = static_cast<spine::RegionAttachment*>(attachment);
+        if (auto* part = static_cast<spine::AtlasRegion*>(region->getRendererObject()))
+          texture = static_cast<Texture2D*>(part->page->getRendererObject());
         worldVertices.resize(8);
         region->computeWorldVertices(slot->getBone(), worldVertices.data(), 0, 2);
         auto& uvs = region->getUVs();
         static const int uvOrder[4] = {6, 0, 2, 4};
-        uvPairs.resize(8);
         for (int v = 0; v < 4; ++v) {
-          uvPairs[v * 2] = uvs[uvOrder[v]];
-          uvPairs[v * 2 + 1] = uvs[uvOrder[v] + 1];
+          regionUV[v * 2] = uvs[uvOrder[v]];
+          regionUV[v * 2 + 1] = uvs[uvOrder[v] + 1];
         }
-        triangleList.assign({0, 1, 2, 2, 3, 0});
         const spine::Color& regionColor = region->getColor();
         r *= regionColor.r;
         g *= regionColor.g;
@@ -665,6 +678,8 @@ void SpinePlayer::render(Renderer& renderer) {
         a *= regionColor.a;
       } else if (attachment->getRTTI().instanceOf(spine::MeshAttachment::rtti)) {
         auto* mesh = static_cast<spine::MeshAttachment*>(attachment);
+        if (auto* part = static_cast<spine::AtlasRegion*>(mesh->getRendererObject()))
+          texture = static_cast<Texture2D*>(part->page->getRendererObject());
         size_t length = mesh->getWorldVerticesLength();
         if (!length) {
           endClipIfNeeded(*slot);
@@ -673,9 +688,10 @@ void SpinePlayer::render(Renderer& renderer) {
         worldVertices.resize(length);
         mesh->computeWorldVertices(*slot, 0, length, worldVertices.data(), 0, 2);
         auto& uvs = mesh->getUVs();
-        uvPairs.assign(uvs.buffer(), uvs.buffer() + uvs.size());
+        uvPairs = uvs.buffer();
         auto& triangles = mesh->getTriangles();
-        triangleList.assign(triangles.buffer(), triangles.buffer() + triangles.size());
+        indices = triangles.buffer();
+        indexCount = triangles.size();
         const spine::Color& meshColor = mesh->getColor();
         r *= meshColor.r;
         g *= meshColor.g;
@@ -702,24 +718,18 @@ void SpinePlayer::render(Renderer& renderer) {
             vertices[v].g = g;
             vertices[v].b = b;
             vertices[v].a = a;
-            screenLeft_ = std::min(screenLeft_, vertices[v].x);
-            screenRight_ = std::max(screenRight_, vertices[v].x);
-            screenTop_ = std::min(screenTop_, vertices[v].y);
-            screenBottom_ = std::max(screenBottom_, vertices[v].y);
           }
-          renderer.draw(model.texture, blend, vertices.data(), static_cast<int>(vertexCount),
-                        triangleList.data(), static_cast<int>(triangleList.size()));
-          recordTriangles(vertices, triangleList.data(), triangleList.size());
+          renderer.draw(texture, blend, vertices.data(), static_cast<int>(vertexCount), indices,
+                        static_cast<int>(indexCount));
+          recordTriangles(slot, vertices, indices, indexCount);
         } else {
-          for (size_t t = 0; t + 2 < triangleList.size(); t += 3) {
-            ClipVertex a{worldVertices[triangleList[t] * 2], worldVertices[triangleList[t] * 2 + 1],
-                         uvPairs[triangleList[t] * 2], uvPairs[triangleList[t] * 2 + 1]};
-            ClipVertex b{worldVertices[triangleList[t + 1] * 2],
-                         worldVertices[triangleList[t + 1] * 2 + 1],
-                         uvPairs[triangleList[t + 1] * 2], uvPairs[triangleList[t + 1] * 2 + 1]};
-            ClipVertex c{worldVertices[triangleList[t + 2] * 2],
-                         worldVertices[triangleList[t + 2] * 2 + 1],
-                         uvPairs[triangleList[t + 2] * 2], uvPairs[triangleList[t + 2] * 2 + 1]};
+          for (size_t t = 0; t + 2 < indexCount; t += 3) {
+            ClipVertex a{worldVertices[indices[t] * 2], worldVertices[indices[t] * 2 + 1],
+                         uvPairs[indices[t] * 2], uvPairs[indices[t] * 2 + 1]};
+            ClipVertex b{worldVertices[indices[t + 1] * 2], worldVertices[indices[t + 1] * 2 + 1],
+                         uvPairs[indices[t + 1] * 2], uvPairs[indices[t + 1] * 2 + 1]};
+            ClipVertex c{worldVertices[indices[t + 2] * 2], worldVertices[indices[t + 2] * 2 + 1],
+                         uvPairs[indices[t + 2] * 2], uvPairs[indices[t + 2] * 2 + 1]};
             clipTriangle(a, b, c);
           }
           if (!vertices.empty() && !clippedIndices.empty()) {
@@ -729,9 +739,9 @@ void SpinePlayer::render(Renderer& renderer) {
               vertex.b = b;
               vertex.a = a;
             }
-            renderer.draw(model.texture, blend, vertices.data(), static_cast<int>(vertices.size()),
+            renderer.draw(texture, blend, vertices.data(), static_cast<int>(vertices.size()),
                           clippedIndices.data(), static_cast<int>(clippedIndices.size()));
-            recordTriangles(vertices, clippedIndices.data(), clippedIndices.size());
+            recordTriangles(slot, vertices, clippedIndices.data(), clippedIndices.size());
           }
         }
       }
@@ -740,12 +750,14 @@ void SpinePlayer::render(Renderer& renderer) {
   }
   clipPolygon_.clear();
   clipEndSlot_ = nullptr;
+  updateMarkers(left, right, top, earTop);
 }
 
 void SpinePlayer::setFacing(int facing) {
   if (facing == facing_) return;
   facing_ = facing < 0 ? -1 : 1;
-  targetAnchor_.x = (anchorBase_.x + anchorOffsetX_) * static_cast<float>(facing_);
+  placementDirty_ = true;
+  positioned_ = false;
 }
 
 bool SpinePlayer::hitTest(float clientX, float clientY) const {
@@ -754,111 +766,51 @@ bool SpinePlayer::hitTest(float clientX, float clientY) const {
       clientY < screenTop_ - 6.0f || clientY > screenBottom_ + 6.0f) {
     return false;
   }
-  for (size_t i = 0; i + 5 < hitTriangles_.size(); i += 6) {
-    float ax = hitTriangles_[i];
-    float ay = hitTriangles_[i + 1];
-    float bx = hitTriangles_[i + 2];
-    float by = hitTriangles_[i + 3];
-    float cx = hitTriangles_[i + 4];
-    float cy = hitTriangles_[i + 5];
-    float d1 = (bx - ax) * (clientY - ay) - (by - ay) * (clientX - ax);
-    float d2 = (cx - bx) * (clientY - by) - (cy - by) * (clientX - bx);
-    float d3 = (ax - cx) * (clientY - cy) - (ay - cy) * (clientX - cx);
-    if ((d1 >= 0.0f && d2 >= 0.0f && d3 >= 0.0f) || (d1 <= 0.0f && d2 <= 0.0f && d3 <= 0.0f)) {
-      return true;
+  for (const auto& range : hitRanges_) {
+    if (clientX < range.left || clientX > range.right || clientY < range.top ||
+        clientY > range.bottom)
+      continue;
+    for (size_t i = range.index; i + 2 < range.index + range.count; i += 3) {
+      auto a = hitVertices_[range.vertex + hitIndices_[i]];
+      auto b = hitVertices_[range.vertex + hitIndices_[i + 1]];
+      auto c = hitVertices_[range.vertex + hitIndices_[i + 2]];
+      float ax = a.x, ay = a.y, bx = b.x, by = b.y, cx = c.x, cy = c.y;
+      float d1 = (bx - ax) * (clientY - ay) - (by - ay) * (clientX - ax);
+      float d2 = (cx - bx) * (clientY - by) - (cy - by) * (clientX - bx);
+      float d3 = (ax - cx) * (clientY - cy) - (ay - cy) * (clientX - cx);
+      if ((d1 >= 0.0f && d2 >= 0.0f && d3 >= 0.0f) || (d1 <= 0.0f && d2 <= 0.0f && d3 <= 0.0f)) {
+        return true;
+      }
     }
   }
   return false;
 }
 
 void SpinePlayer::screenToWorld(float screenX, float screenY, float& worldX, float& worldY) const {
-  float cameraX = cameraAnchor_.x;
-  float cameraY = cameraAnchor_.y + zoom_ * viewportHeight_ * 0.5f - zoom_ * bottomMargin_;
+  float cameraX = 0.0f;
+  float cameraY = zoom_ * viewportHeight_ * 0.5f - zoom_ * bottomMargin_;
   worldX = cameraX + (screenX - viewportWidth_ * 0.5f) * zoom_;
   worldY = cameraY - (screenY - viewportHeight_ * 0.5f) * zoom_;
 }
 
 void SpinePlayer::worldToScreen(float worldX, float worldY, float& screenX, float& screenY) const {
-  float cameraX = cameraAnchor_.x;
-  float cameraY = cameraAnchor_.y + zoom_ * viewportHeight_ * 0.5f - zoom_ * bottomMargin_;
+  float cameraX = 0.0f;
+  float cameraY = zoom_ * viewportHeight_ * 0.5f - zoom_ * bottomMargin_;
   screenX = viewportWidth_ * 0.5f + (worldX - cameraX) / zoom_;
   screenY = viewportHeight_ * 0.5f - (worldY - cameraY) / zoom_;
 }
 
 bool SpinePlayer::dotScreenPosition(float& screenX, float& screenY) const {
-  if (!ready_ || !manifest_) return false;
-  const Model& model = models_[form_ == Form::Base ? 0 : 1];
-  std::string key;
-  if (!plan_.steps.empty()) key = plan_.steps.back().anim;
-  auto override = layout_.states.find(key);
-  if (override != layout_.states.end() && override->second.hasDot) {
-    float worldX = override->second.dotX * static_cast<float>(facing_);
-    float worldY = override->second.dotY;
-    float cameraY = cameraAnchor_.y + zoom_ * viewportHeight_ * 0.5f - zoom_ * bottomMargin_;
-    screenX = viewportWidth_ * 0.5f + (worldX - cameraAnchor_.x) / zoom_;
-    screenY = viewportHeight_ * 0.5f - (worldY - cameraY) / zoom_;
-    return true;
-  }
-  auto box = model.boxesTopRight.find(key);
-  if (box == model.boxesTopRight.end()) {
-    const char* fallback = form_ == Form::Base ? "standIdle" : "idle";
-    box = model.boxesTopRight.find(fallback);
-    if (box == model.boxesTopRight.end()) return false;
-  }
-  float worldX = box->second.x * static_cast<float>(facing_);
-  float worldY = box->second.y;
-  float cameraY = cameraAnchor_.y + zoom_ * viewportHeight_ * 0.5f - zoom_ * bottomMargin_;
-  screenX = viewportWidth_ * 0.5f + (worldX - cameraAnchor_.x) / zoom_;
-  screenY = viewportHeight_ * 0.5f - (worldY - cameraY) / zoom_;
-  return true;
-}
-
-bool SpinePlayer::headScreenAnchor(float& centerX, float& topY) const {
-  if (!ready_ || !manifest_) return false;
-  const Model& model = models_[form_ == Form::Base ? 0 : 1];
-  std::string key;
-  if (!plan_.steps.empty()) key = plan_.steps.back().anim;
-  auto entry = model.headCenters.find(key);
-  if (entry == model.headCenters.end()) {
-    const char* fallback = form_ == Form::Base ? "standIdle" : "idle";
-    entry = model.headCenters.find(fallback);
-    if (entry == model.headCenters.end()) return false;
-  }
-  float worldX = entry->second.x * static_cast<float>(facing_);
-  float worldY = entry->second.y;
-  float cameraY = cameraAnchor_.y + zoom_ * viewportHeight_ * 0.5f - zoom_ * bottomMargin_;
-  centerX = viewportWidth_ * 0.5f + (worldX - cameraAnchor_.x) / zoom_;
-  topY = viewportHeight_ * 0.5f - (worldY - cameraY) / zoom_;
+  if (!positioned_) return false;
+  screenX = std::clamp(dot_.x, 12 * dpi_, std::max(12 * dpi_, viewportWidth_ - 12 * dpi_));
+  screenY = std::clamp(dot_.y, 12 * dpi_, std::max(12 * dpi_, viewportHeight_ - 12 * dpi_));
   return true;
 }
 
 bool SpinePlayer::cardAnchor(float& centerX, float& lineY) const {
-  if (!ready_ || !manifest_) return false;
-  const Model& model = models_[form_ == Form::Base ? 0 : 1];
-  std::string key;
-  if (!plan_.steps.empty()) key = plan_.steps.back().anim;
-  auto override = layout_.states.find(key);
-  if (override != layout_.states.end() && override->second.hasCard) {
-    float worldX = override->second.cardX * static_cast<float>(facing_);
-    float worldY = override->second.cardY;
-    float cameraY = cameraAnchor_.y + zoom_ * viewportHeight_ * 0.5f - zoom_ * bottomMargin_;
-    centerX = viewportWidth_ * 0.5f + (worldX - cameraAnchor_.x) / zoom_;
-    lineY = viewportHeight_ * 0.5f - (worldY - cameraY) / zoom_;
-    return true;
-  }
-  auto line = model.idleLines.find(key);
-  if (line == model.idleLines.end()) {
-    const char* fallback = form_ == Form::Base ? "standIdle" : "idle";
-    line = model.idleLines.find(fallback);
-    if (line == model.idleLines.end()) return false;
-  }
-  float cameraX = cameraAnchor_.x;
-  float cameraY = cameraAnchor_.y + zoom_ * viewportHeight_ * 0.5f - zoom_ * bottomMargin_;
-  float worldX = line->second.x * static_cast<float>(facing_);
-  float worldY = line->second.y;
-  centerX = viewportWidth_ * 0.5f + (worldX - cameraX) / zoom_;
-  lineY = viewportHeight_ * 0.5f - (worldY - cameraY) / zoom_;
-  return true;
+  centerX = card_.x;
+  lineY = card_.y;
+  return positioned_;
 }
 
 void SpinePlayer::dumpAnimation(const std::string& petKey) {
@@ -881,10 +833,12 @@ void SpinePlayer::dumpAnimation(const std::string& petKey) {
       for (size_t i = 0; i < order.size(); ++i) orderIndex[order[i]] = static_cast<int>(i);
       for (size_t i = 0; i < slots.size(); ++i) {
         std::string name = slots[i]->getData().getName().buffer();
-        if (name.find("Eye") == std::string::npos && name.find("Brow") == std::string::npos) continue;
+        if (name.find("Eye") == std::string::npos && name.find("Brow") == std::string::npos)
+          continue;
         spine::Attachment* attachment = slots[i]->getAttachment();
         std::string extra;
-        if ((name == "F_L_Eyeball_A" || name == "F_L_C_Eye_B" || name == "F_L_U_Eye_A") && attachment) {
+        if ((name == "F_L_Eyeball_A" || name == "F_L_C_Eye_B" || name == "F_L_U_Eye_A") &&
+            attachment) {
           if (attachment->getRTTI().instanceOf(spine::MeshAttachment::rtti)) {
             auto* mesh = static_cast<spine::MeshAttachment*>(attachment);
             size_t length = mesh->getWorldVerticesLength();
@@ -905,8 +859,8 @@ void SpinePlayer::dumpAnimation(const std::string& petKey) {
             if (name == "F_L_Eyeball_A" && slots[i]->getDeform().size()) {
               char more[128];
               snprintf(more, sizeof(more), "[d0=%.1f d1=%.1f d2=%.1f d3=%.1f] ",
-                       slots[i]->getDeform()[0], slots[i]->getDeform()[1],
-                       slots[i]->getDeform()[2], slots[i]->getDeform()[3]);
+                       slots[i]->getDeform()[0], slots[i]->getDeform()[1], slots[i]->getDeform()[2],
+                       slots[i]->getDeform()[3]);
               extra += more;
             }
           } else if (attachment->getRTTI().instanceOf(spine::RegionAttachment::rtti)) {
@@ -914,8 +868,8 @@ void SpinePlayer::dumpAnimation(const std::string& petKey) {
             float verts[8];
             region->computeWorldVertices(slots[i]->getBone(), verts, 0, 2);
             char tmp[64];
-            snprintf(tmp, sizeof(tmp), "[region %.1fx%.1f] ",
-                     std::abs(verts[0] - verts[4]), std::abs(verts[1] - verts[5]));
+            snprintf(tmp, sizeof(tmp), "[region %.1fx%.1f] ", std::abs(verts[0] - verts[4]),
+                     std::abs(verts[1] - verts[5]));
             extra = tmp;
           }
         }

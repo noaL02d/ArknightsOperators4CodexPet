@@ -4,10 +4,25 @@ const { pathToFileURL } = require('node:url');
 const { ipcRenderer } = require('electron');
 
 const root = path.resolve(__dirname, '../..');
-const operatorDir = path.join(root, 'public/assets/operators/char_1015_aglna2');
-const manifest = JSON.parse(fs.readFileSync(path.join(operatorDir, 'pet.json'), 'utf8'));
-
-const STATES = [
+const {catalog,resolveAnimations} = require('../operators.cjs');
+const operators=catalog(root);
+const selector=document.getElementById('operator');
+const selected=operators.find(op=>op.id===new URLSearchParams(location.search).get('id')) || operators[0];
+if (!selected) throw new Error('无可用干员，请检查资源目录。');
+const {manifest,dir:operatorDir}=selected;
+for (const op of operators) selector.add(new Option(op.manifest.name || op.id,op.id));
+selector.value=selected.id;
+selector.onchange=()=>{ location.search='?id='+encodeURIComponent(selector.value); };
+let facing=1, fullPanel=false, camX=0, camY=300, bodyPoint=null;
+const hipBone = manifest.anchors?.hip ?? 'F_Hip';
+const anchorY = (manifest.referenceHeight || 520) * .36;
+const placement = { base: new Map(), battle: new Map() };
+const matcher=(key,fallback)=>manifest.anchors?.[key]?.length
+  ? {test:name=>manifest.anchors[key].includes(name)} : fallback;
+const bodyMatch=matcher('body',/Body(?!_Bag)/);
+const headMatch=matcher('head',/Head/);
+const earMatch=matcher('ear',/Ear/);
+let STATES = [
   { key: 'standIdle', label: '基建·站', form: 'base' },
   { key: 'sitIdle', label: '基建·坐', form: 'base' },
   { key: 'lieIdle', label: '基建·躺', form: 'base' },
@@ -17,7 +32,7 @@ const STATES = [
   { key: 'skill3Idle', label: '战斗·技能三', form: 'battle' },
 ];
 
-const CAM_Y = 300;
+
 const glCanvas = document.getElementById('gl');
 const ovCanvas = document.getElementById('ov');
 const ctx2d = ovCanvas.getContext('2d');
@@ -39,7 +54,7 @@ const transitionFields = {
   x: document.getElementById('transition-x'),
   y: document.getElementById('transition-y'),
 };
-const DEFAULT_TRANSITION = { mix: 0.12, x: 0, y: 0 };
+const DEFAULT_TRANSITION = { mix: 0.16, x: 0, y: 0 };
 
 let dpr = window.devicePixelRatio || 1;
 let viewScale = 1;
@@ -60,15 +75,16 @@ let drag = null;
 let renderer = null;
 let camera = null;
 let lastFrame = performance.now();
+let boundsVertices = new Float32Array(256);
 
-const FIELD_IDS = [
+const coordinateFields = [
   ['dot', 'x', 'f-dot-x'],
   ['dot', 'y', 'f-dot-y'],
   ['card', 'x', 'f-card-x'],
   ['card', 'y', 'f-card-y'],
   ['body', 'x', 'f-body-x'],
   ['body', 'y', 'f-body-y'],
-];
+].map(([group, axis, id]) => [group, axis, document.getElementById(id)]);
 
 const gl = glCanvas.getContext('webgl', {
   alpha: true,
@@ -125,28 +141,27 @@ function boundsOf(target, pattern) {
   let maxX = -Infinity;
   let maxY = -Infinity;
   let found = false;
-  const verts = new Float32Array(4096);
   for (const slot of target.drawOrder) {
-    if (!slot.bone.active) continue;
+    if (!slot.bone.active || slot.color.a<=0) continue;
     if (pattern && !pattern.test(slot.data.name)) continue;
     const attachment = slot.getAttachment();
     if (!attachment) continue;
     let length = 0;
     if (attachment instanceof spine.RegionAttachment) {
       length = 8;
-      attachment.computeWorldVertices(slot.bone, verts, 0, 2);
+      attachment.computeWorldVertices(slot.bone, boundsVertices, 0, 2);
     } else if (attachment instanceof spine.MeshAttachment) {
       length = attachment.worldVerticesLength;
-      if (length > verts.length) continue;
-      attachment.computeWorldVertices(slot, 0, length, verts, 0, 2);
+      if (length > boundsVertices.length) boundsVertices = new Float32Array(length);
+      attachment.computeWorldVertices(slot, 0, length, boundsVertices, 0, 2);
     } else {
       continue;
     }
     for (let i = 0; i < length; i += 2) {
-      minX = Math.min(minX, verts[i]);
-      maxX = Math.max(maxX, verts[i]);
-      minY = Math.min(minY, verts[i + 1]);
-      maxY = Math.max(maxY, verts[i + 1]);
+      minX = Math.min(minX, boundsVertices[i]);
+      maxX = Math.max(maxX, boundsVertices[i]);
+      minY = Math.min(minY, boundsVertices[i + 1]);
+      maxY = Math.max(maxY, boundsVertices[i + 1]);
     }
     found = true;
   }
@@ -159,16 +174,17 @@ function poseAt(data, name, time) {
   probeState.setAnimation(0, name, true);
   probeState.update(time);
   probeState.apply(probe);
+  placeProbe(probe, data, name);
   probe.updateWorldTransform();
-  const head = boundsOf(probe, /Head/);
-  const ears = boundsOf(probe, /Ear/);
+  const head = boundsOf(probe,headMatch);
+  const ears = boundsOf(probe,earMatch);
   return { head, ears };
 }
 
 function defaultsFor(key, form) {
   const name = manifest.animations[form][key];
   const { head, ears } = poseAt(models[form], name, 0.3);
-  const dot = { x: (head ? head.maxX : 0) - 2, y: (head ? head.maxY : 0) - 2 };
+  const dot = { x: (head ? head.maxX : 0) + 10*worldPerPixel()*dpr, y: (head ? head.maxY : 0) };
   const card = {
     x: head ? (head.minX + head.maxX) * 0.5 : 0,
     y: ears ? ears.maxY : head ? head.maxY : 0,
@@ -183,8 +199,8 @@ function worldPerPixel() {
 function worldToScreen(x, y) {
   const z = worldPerPixel();
   return {
-    x: (glCanvas.width / 2 + x / z) / dpr,
-    y: (glCanvas.height / 2 - (y - CAM_Y) / z) / dpr,
+    x: (glCanvas.width / 2 + (x-camX) / z) / dpr,
+    y: (glCanvas.height / 2 - (y - camY) / z) / dpr,
   };
 }
 
@@ -192,7 +208,7 @@ function screenToWorld(x, y) {
   const z = worldPerPixel();
   const px = x * dpr;
   const py = y * dpr;
-  return { x: (px - glCanvas.width / 2) * z, y: CAM_Y - (py - glCanvas.height / 2) * z };
+  return { x: camX+(px - glCanvas.width / 2) * z, y: camY - (py - glCanvas.height / 2) * z };
 }
 
 function setState(s) {
@@ -227,10 +243,35 @@ function seek(seconds) {
   skeleton.updateWorldTransform();
 }
 
+function limitRoot(target) {
+  const clamp = manifest.rootClamp;
+  if (!Number.isFinite(clamp)) return;
+  const root = target.findBone(manifest.rootBone || 'F_All');
+  if (!root) return;
+  for (const axis of ['x', 'y']) {
+    const base = root.data[axis];
+    root[axis] = Math.max(base - clamp, Math.min(base + clamp, root[axis]));
+  }
+}
+
+function placeProbe(probe, data, name) {
+  const form = data === models.base ? 'base' : 'battle';
+  const offset = placement[form].get(name);
+  probe.x = offset.x;
+  probe.y = offset.y;
+  limitRoot(probe);
+}
+
+function offsetFor(form, name, key) {
+  const offset = placement[form].get(name);
+  const body = layout[key]?.body ?? (current.form === form ? layout[current.key].body : null);
+  return { x: offset.x + (body?.x ?? 0), y: offset.y + (body?.y ?? 0) };
+}
+
 function applyBody() {
-  const body = layout[current.key].body;
-  skeleton.x = body.x;
-  skeleton.y = body.y;
+  const offset = offsetFor(current.form, animName, current.key);
+  skeleton.x = offset.x * facing;
+  skeleton.y = offset.y;
 }
 
 function transitionKey() {
@@ -263,7 +304,7 @@ function transitionClip(id) {
   const name = manifest.animations[form][key];
   const loop = STATES.some((state) => state.key === key && state.form === form)
     || ['move', 'skill2TakeoffLoop', 'skill3Move'].includes(key);
-  return { form, data, name, loop, duration: data.findAnimation(name).duration };
+  return { form, key, data, name, loop, duration: data.findAnimation(name).duration };
 }
 
 function beginTransitionPreview() {
@@ -311,27 +352,24 @@ function updateTransitionPreview(dt) {
     ? (p.settings.mix > 0 ? Math.min(1, (p.elapsed - p.lead) / p.settings.mix) : 1)
     : 0;
   const { x, y } = transitionSettings(p.key);
-  const body = layout[current.key].body;
-  const rootBone = p.skeleton.findBone(manifest.rootBone || 'F_All');
-  const clamp = manifest.rootClamp ?? 80;
-  if (rootBone) {
-    rootBone.x = Math.max(rootBone.data.x - clamp, Math.min(rootBone.data.x + clamp, rootBone.x));
-    rootBone.y = Math.max(rootBone.data.y - clamp, Math.min(rootBone.data.y + clamp, rootBone.y));
-  }
-  p.skeleton.x = body.x + p.sourceOffset.x * (1 - progress) + x * progress;
-  p.skeleton.y = body.y + p.sourceOffset.y * (1 - progress) + y * progress;
+  const blend=progress*progress*(3-2*progress);
+  const a = offsetFor(p.from.form, p.from.name, p.from.key);
+  const b = offsetFor(p.to.form, p.to.name, p.to.key);
+  const mix = p.from.form === p.to.form ? progress : Number(p.switched);
+  p.skeleton.x = (a.x + (b.x - a.x) * mix + p.sourceOffset.x * (1-blend) + x * blend) * facing;
+  p.skeleton.y = a.y + (b.y - a.y) * mix + p.sourceOffset.y * (1-blend) + y * blend;
 }
 
 function updateReadout() {
   const entry = layout[current.key];
-  const fmt = (v) => v.toFixed(1);
-  valsBox.textContent = preview
+  const animation = preview
     ? `${preview.from.name} → ${preview.to.name}`
     : `动画 ${animName} · ${animDuration.toFixed(2)}s`;
-  for (const [group, axis, id] of FIELD_IDS) {
-    const input = document.getElementById(id);
-    if (!input || document.activeElement === input) continue;
-    input.value = fmt(entry[group][axis]);
+  if (valsBox.textContent !== animation) valsBox.textContent = animation;
+  for (const [group, axis, input] of coordinateFields) {
+    if (document.activeElement === input) continue;
+    const value = entry[group][axis].toFixed(1);
+    if (input.value !== value) input.value = value;
   }
 }
 
@@ -354,8 +392,9 @@ function headStats(state) {
   for (let i = 1; i <= steps; i++) {
     probeState.update(anim.duration / steps);
     probeState.apply(probe);
+    placeProbe(probe, data, name);
     probe.updateWorldTransform();
-    const box = boundsOf(probe, /Head/);
+    const box = boundsOf(probe,headMatch);
     if (!box) continue;
     frames++;
     for (const key of Object.keys(edges)) {
@@ -460,9 +499,25 @@ function drawOverlay(head, ears) {
     ctx2d.setLineDash([]);
   }
 
-  if (preview) return;
+  const guide = worldToScreen(0, anchorY);
+  ctx2d.strokeStyle = 'rgba(255,202,74,0.7)';
+  ctx2d.setLineDash([6, 5]);
+  ctx2d.beginPath();
+  ctx2d.moveTo(0, guide.y);
+  ctx2d.lineTo(w, guide.y);
+  ctx2d.stroke();
+  ctx2d.setLineDash([]);
+  ctx2d.fillStyle = '#ffca4a';
+  ctx2d.fillText('对齐基线', 12, guide.y - 6);
+  if (bodyPoint) {
+    const pt=worldToScreen(bodyPoint.x,bodyPoint.y);
+    ctx2d.strokeStyle='#ffca4a';
+    ctx2d.beginPath();
+    ctx2d.moveTo(pt.x-10,pt.y); ctx2d.lineTo(pt.x+10,pt.y);
+    ctx2d.moveTo(pt.x,pt.y-10); ctx2d.lineTo(pt.x,pt.y+10);ctx2d.stroke();
+  }
   const entry = layout[current.key];
-  const dot = worldToScreen(entry.dot.x, entry.dot.y);
+  const dot = worldToScreen(entry.dot.x*facing, entry.dot.y);
   ctx2d.fillStyle = 'rgba(90,168,255,0.95)';
   ctx2d.beginPath();
   ctx2d.arc(dot.x, dot.y, 6, 0, Math.PI * 2);
@@ -471,22 +526,70 @@ function drawOverlay(head, ears) {
   ctx2d.lineWidth = 1;
   ctx2d.stroke();
 
-  const card = worldToScreen(entry.card.x, entry.card.y);
+  const card = worldToScreen(entry.card.x*facing,entry.card.y+worldPerPixel()*dpr*12);
   const cw = 320;
-  const ch = 440;
+  const ch = fullPanel?440:118;
   ctx2d.fillStyle = 'rgba(20,23,30,0.55)';
   ctx2d.strokeStyle = 'rgba(127,215,255,0.8)';
   ctx2d.lineWidth = 1.2;
   ctx2d.beginPath();
-  ctx2d.roundRect(card.x - cw / 2, card.y - ch, cw, ch, 10);
+  ctx2d.roundRect(card.x - cw / 2, card.y - ch, cw, ch, 2);
   ctx2d.fill();
   ctx2d.stroke();
   ctx2d.fillStyle = 'rgba(200,230,255,0.9)';
-  ctx2d.fillText('消息窗口', card.x - cw / 2 + 8, card.y - ch + 16);
+  ctx2d.fillText(fullPanel?'等待回答    /    1 of 1':'会话动态    /    CODEX',card.x-140,card.y-ch+25);
+  ctx2d.fillStyle='#ffca4a';
+  ctx2d.fillRect(card.x-146,card.y-ch+41,3,41);
+  ctx2d.fillText('等待回答',card.x-132,card.y-ch+56);
+  ctx2d.fillStyle='#dfe5ec';
+  ctx2d.fillText('预览消息与角色之间的距离',card.x-132,card.y-ch+78);
   ctx2d.fillStyle = 'rgba(127,215,255,0.9)';
   ctx2d.beginPath();
   ctx2d.arc(card.x, card.y, 3, 0, Math.PI * 2);
   ctx2d.fill();
+}
+
+// The same fixed origin and sampling rules as SpinePlayer::loadModel.
+function measureOffset(data, name) {
+  const clip = data.findAnimation(name);
+  const samples = Math.max(4, Math.min(40, Math.trunc(clip.duration * 12)));
+  const probe = new spine.Skeleton(data);
+  const hip = probe.findBone(hipBone);
+  const track = new spine.AnimationState(new spine.AnimationStateData(data));
+  track.setAnimation(0, name, false);
+  let x = 0, y = 0, count = 0;
+  for (let n = 0; n < samples; n++) {
+    if (n) track.update(clip.duration / samples);
+    track.apply(probe);
+    limitRoot(probe);
+    probe.updateWorldTransform();
+    if (hip?.active) {
+      x += hip.worldX;
+      y += hip.worldY;
+    } else {
+      const b = boundsOf(probe, bodyMatch) || boundsOf(probe, headMatch) || boundsOf(probe);
+      if (!b) continue;
+      x += (b.minX + b.maxX) / 2;
+      y += (b.minY + b.maxY) / 2;
+    }
+    count++;
+  }
+  return count ? { x: -x / count, y: anchorY - y / count } : { x: 0, y: 0 };
+}
+
+function preparePlacement() {
+  for (const [form, data] of Object.entries(models)) {
+    const names = manifest.animations[form];
+    const first = STATES.find(state => state.form === form);
+    if (!first) {
+      delete models[form];
+      continue;
+    }
+    const shared = form === 'battle' ? measureOffset(data, names[first.key]) : null;
+    for (const name of new Set(Object.values(names))) {
+      placement[form].set(name, shared ?? measureOffset(data, name));
+    }
+  }
 }
 
 function frame(now) {
@@ -497,14 +600,36 @@ function frame(now) {
   } else if (playing && animState) {
     animState.update(dt);
     animState.apply(skeleton);
-    timeInput.value = String(Math.round((Number(timeInput.value) + dt * 1000) % (animDuration * 1000)));
+    const time = animState.getCurrent(0).getAnimationTime();
+    timeInput.value = String(Math.round(time * 1000));
   }
   if (!preview) applyBody();
   const displayed = preview ? preview.skeleton : skeleton;
+  displayed.scaleX=facing;
+  limitRoot(displayed);
   displayed.updateWorldTransform();
-
-  camera.position.x = 0;
-  camera.position.y = CAM_Y;
+  const head = boundsOf(displayed, headMatch), ears = boundsOf(displayed, earMatch);
+  const hip = displayed.findBone(hipBone);
+  const body = !hip?.active || !head ? boundsOf(displayed, bodyMatch) || head || boundsOf(displayed) : null;
+  bodyPoint = hip?.active ? {x: hip.worldX, y: hip.worldY}
+    : body ? {x: (body.minX + body.maxX) / 2, y: (body.minY + body.maxY) / 2} : null;
+  const entry = layout[current.key], overrides = savedStates[current.key] || {};
+  const anchor = head || body;
+  const unit = worldPerPixel() * dpr;
+  camX = 0;
+  camY = (manifest.referenceHeight || 520) * .54 - 8 * unit;
+  if (anchor) {
+    if (!overrides.dot && drag?.target !== 'dot') {
+      entry.dot.x = (facing > 0 ? anchor.maxX : -anchor.minX) + 14 * unit;
+      entry.dot.y = anchor.maxY + 4 * unit;
+    }
+    if (!overrides.card && drag?.target !== 'card') {
+      entry.card.x = (anchor.minX + anchor.maxX) * facing / 2;
+      entry.card.y = Math.max(ears?.maxY ?? -Infinity, anchor.maxY);
+    }
+  }
+  camera.position.x=camX;
+  camera.position.y=camY;
   camera.zoom = worldPerPixel();
   gl.viewport(0, 0, glCanvas.width, glCanvas.height);
   gl.clearColor(0.06, 0.07, 0.09, 1);
@@ -514,7 +639,26 @@ function frame(now) {
   renderer.end();
 
   updateReadout();
-  drawOverlay(boundsOf(displayed, /Head/), boundsOf(displayed, /Ear/));
+  drawOverlay(head,ears);
+  if (!frame.ready) {
+    frame.ready=true;
+    if (new URLSearchParams(location.search).has('smoke')) {
+      for (const state of STATES) {
+        setState(state);
+        applyBody();
+        const x = skeleton.x, y = skeleton.y;
+        seek(animDuration * .6);
+        applyBody();
+        if (!Number.isFinite(x+y) || skeleton.x !== x || skeleton.y !== y)
+          throw new Error('Unstable placement: ' + animName);
+        if (!Number.isFinite(animDuration)) throw new Error('Invalid animation duration');
+      }
+      beginTransitionPreview();
+      for (let i=0;i<24;i++) updateTransitionPreview(.03);
+      stopTransitionPreview();
+    }
+    ipcRenderer.send('preview-ready',null);
+  }
   requestAnimationFrame(frame);
 }
 
@@ -530,10 +674,10 @@ function resize() {
 
 function hitWorld(mouse) {
   const entry = layout[current.key];
-  const dot = worldToScreen(entry.dot.x, entry.dot.y);
-  const card = worldToScreen(entry.card.x, entry.card.y);
+  const dot = worldToScreen(entry.dot.x*facing, entry.dot.y);
+  const card = worldToScreen(entry.card.x*facing,entry.card.y+worldPerPixel()*dpr*12);
   if (Math.hypot(mouse.x - dot.x, mouse.y - dot.y) < 14) return 'dot';
-  if (Math.abs(mouse.x - card.x) < 160 && mouse.y > card.y - 440 && mouse.y < card.y + 10) {
+  if (Math.abs(mouse.x - card.x) < 160 && mouse.y > card.y - (fullPanel?440:118) && mouse.y < card.y + 10) {
     return 'card';
   }
   return 'body';
@@ -546,7 +690,7 @@ function onPointerDown(event) {
   const target = mode === 'none' ? hitWorld(mouse) : mode;
   const world = screenToWorld(mouse.x, mouse.y);
   const entry = layout[current.key];
-  drag = { target, key: current.key, start: world, origin: { ...entry[target] } };
+  drag = { mouse, target, key: current.key, start: world, origin: { ...entry[target] } };
 }
 
 function onPointerMove(event) {
@@ -555,7 +699,11 @@ function onPointerMove(event) {
   const world = screenToWorld(event.clientX - rect.left, event.clientY - rect.top);
   const entry = layout[drag.key];
   const target = drag.target;
-  entry[target].x = Math.round((drag.origin.x + world.x - drag.start.x) * 10) / 10;
+  if (target==='body') {
+    world.x=drag.start.x+(event.clientX-rect.left-drag.mouse.x)*dpr*worldPerPixel();
+    world.y=drag.start.y-(event.clientY-rect.top-drag.mouse.y)*dpr*worldPerPixel();
+  }
+  entry[target].x = Math.round((drag.origin.x + (world.x - drag.start.x)*facing) * 10) / 10;
   entry[target].y = Math.round((drag.origin.y + world.y - drag.start.y) * 10) / 10;
 }
 
@@ -575,7 +723,7 @@ function saveStateGroup(key, group) {
 
 async function saveLayout(exportCopy = false) {
   const revision = ++saveRevision;
-  const payload = { version: 1, operatorId: manifest.id, states: savedStates, transitions };
+  const payload = { version: 2, operatorId: manifest.id, states: savedStates, transitions };
   try {
     const target = await ipcRenderer.invoke('save-layout', JSON.stringify(payload, null, 2), exportCopy);
     if (revision === saveRevision) {
@@ -594,7 +742,7 @@ function buildUi() {
     button.addEventListener('click', () => setState(state));
     stateBox.appendChild(button);
   }
-  for (const form of ['base', 'battle']) {
+  for (const form of Object.keys(models)) {
     for (const [key, name] of Object.entries(manifest.animations[form])) {
       const option = document.createElement('option');
       option.value = form + '|' + name;
@@ -608,7 +756,21 @@ function buildUi() {
       transitionTo.appendChild(transitionOption.cloneNode(true));
     }
   }
-  transitionTo.value = 'base/interact';
+  if (models.base && manifest.animations.base?.interact) transitionTo.value='base/interact';
+  document.getElementById('mirror').onclick=event=>{
+    facing*=-1;
+    event.target.textContent=facing>0?'向左预览':'向右预览';
+  };
+  document.getElementById('panel').onclick=event=>{
+    fullPanel=!fullPanel;
+    event.target.textContent=fullPanel?'显示紧凑卡片':'显示完整卡片';
+  };
+  document.getElementById('reset-group').onclick=()=>{
+    if (mode==='none') return;
+    if (savedStates[current.key]) delete savedStates[current.key][mode];
+    layout[current.key][mode]=defaultsFor(current.key,current.form)[mode];
+    saveLayout();
+  };
   for (const select of [transitionFrom, transitionTo]) {
     select.addEventListener('change', () => {
       stopTransitionPreview();
@@ -653,8 +815,7 @@ function buildUi() {
   }
   modeBox.querySelector('[data-mode="dot"]').classList.add('active');
 
-  for (const [group, axis, id] of FIELD_IDS) {
-    const input = document.getElementById(id);
+  for (const [group, axis, input] of coordinateFields) {
     input.addEventListener('input', () => {
       const value = input.valueAsNumber;
       if (!Number.isFinite(value)) return;
@@ -702,10 +863,19 @@ async function init() {
   renderer.skeletonRenderer.premultipliedAlpha = true;
   camera = new spine.webgl.OrthoCamera(glCanvas.width, glCanvas.height);
   resize();
-  buildUi();
-  models.base = await loadModel('base');
-  models.battle = await loadModel('battle');
-  const saved = await ipcRenderer.invoke('load-layout');
+  const saved=await ipcRenderer.invoke('load-layout',manifest.id);
+  for (const form of ['base','battle']) if (manifest.models[form]) {
+    models[form]=await loadModel(form);
+    resolveAnimations(manifest,form,models[form]);
+  }
+  STATES=STATES.filter(state=>{
+    const names=manifest.animations[state.form];
+    if (!models[state.form]) return false;
+    if (!names[state.key] && state.key.startsWith('skill')) state.key=state.key.replace('Idle','Loop');
+    return !!names[state.key];
+  });
+  if (!STATES.length) throw new Error('找不到可用待机动作');
+  preparePlacement();
   savedStates = { ...saved?.states };
   transitions = { ...saved?.transitions };
   for (const state of STATES) {
@@ -714,11 +884,13 @@ async function init() {
     for (const group of Object.keys(defaults)) Object.assign(defaults[group], entry?.[group]);
     layout[state.key] = defaults;
   }
+  buildUi();
   setState(STATES[0]);
   statusBox.textContent = '调整自动保存，动画衔接在下次触发时生效';
   requestAnimationFrame(frame);
 }
 
 init().catch((error) => {
+  ipcRenderer.send('preview-ready',String(error));
   statusBox.textContent = '加载失败：' + (error && error.message ? error.message : error);
 });

@@ -15,7 +15,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1 -Console   
 普通构建同时生成 `../release/ArknightsPet-win64.zip`，`-Version` 可在包名中加入版本号。
 加 `-WithEditor` 会额外生成独立的布局编辑器 ZIP，首次打包需要下载 Electron 运行时。
 `-Console` 用于调试，跳过 ZIP 打包。
-构建脚本会按源文件/头文件时间戳增量编译，切换 `-Console` 会重建全部对象。
+构建脚本会按源文件和头文件时间戳增量编译。桌宠、Spine 和 SQLite 分别检查各自的头文件，切换 `-Console` 会重建全部对象。
 
 ## 源码
 
@@ -32,6 +32,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1 -Console   
 | `vendor/spine-cpp/` | 官方 Spine 3.8 运行时 |
 | `vendor/sqlite/` | SQLite amalgamation（只读） |
 
+详见 [架构与干员接入](../ARCHITECTURE.md)。
+
 ## 渲染要点
 
 - 窗口：`WS_EX_NOREDIRECTIONBITMAP` + `CreateSwapChainForComposition` + `IDCompositionVisual`，
@@ -42,12 +44,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1 -Console   
   `SkeletonClipping` 在 MinGW 下会崩在 `Triangulator::triangulate`。
 - 帧循环用 QPC 定 60fps，`MsgWaitForMultipleObjectsEx` 等消息；窗口隐藏时完全停帧。
 
+## 会话与卡片
+
+会话监视线程递归监听 rollout 目录，按变化增量读取，定期补扫并通过只读 SQLite 连接刷新未读回执。
+窗口线程读取最新的会话快照，用来更新圆点和消息卡片。
+卡片的回复提交由独立线程调用 Windows UI Automation。询问卡片始终以 320 × 440 DIP 布局，内容过长时在卡片内滚动。
+
 ## 运行期文件
 
 | 路径 | 内容 |
 |---|---|
-| `%APPDATA%\ArknightsOperators4CodexPet\config.json` | 形态、状态、缩放、位置、置顶、自启 |
-| `%APPDATA%\ArknightsOperators4CodexPet\layout.json` | 布局编辑器导出的逐状态偏移（可删） |
+| `%APPDATA%\ArknightsOperators4CodexPet\config.json` | 当前干员、缩放、位置、置顶、自启 |
+| `%APPDATA%\ArknightsOperators4CodexPet\operators\<id>\state.json` | 该干员上次使用的形态与状态 |
+| `%APPDATA%\ArknightsOperators4CodexPet\operators\<id>\layout.json` | 布局编辑器导出的逐状态偏移（可删） |
 | `~/.codex/session_index.jsonl`、`~/.codex/sessions/**` | 会话来源 |
 | `~/.codex/state_5.sqlite` | `thread_read_receipts` 未读回执 |
 
@@ -55,11 +64,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1 -Console   
 
 ```powershell
 build\ArknightsPet.exe --snapshot out.png --form battle --battle skill3 --scale 1.6 --frames 78
+build\ArknightsPet.exe --snapshot sit.png --form base --base sit --action click --frames 180 --trace-placement
+build\ArknightsPet.exe --benchmark-update 30000 --form base --base stand
 build\ArknightsPet.exe --selftest
 build\ArknightsPet.exe --selftest-questions
 build\ArknightsPet.exe --dump-codex-ui
 build\ArknightsPet.exe --dump standIdle
 ```
 
-`--snapshot` 走离屏渲染路径（不建窗口），`--selftest` 只跑状态机，`--dump` 输出槽位/附件/包围盒变化。
+`--snapshot` 走离屏渲染路径（不建窗口），`--selftest` 校验动作、通知、卡片尺寸和边缘定位，`--dump` 输出槽位/附件/包围盒变化。
 `--selftest-questions` 验证计划询问解析，`--dump-codex-ui` 输出当前 Codex 询问面板附近的无障碍元素。

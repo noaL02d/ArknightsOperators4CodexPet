@@ -3,6 +3,7 @@
 #include <commctrl.h>
 #include <richedit.h>
 #include <windowsx.h>
+#include <set>
 
 #include <algorithm>
 #include <cmath>
@@ -14,7 +15,9 @@
 
 namespace {
 
-constexpr int kMaxRows = 10;
+constexpr COLORREF gold = RGB(255, 202, 74);
+constexpr COLORREF muted = RGB(164, 177, 191);
+constexpr COLORREF ink = RGB(238, 242, 247);
 constexpr float kCardWidthDip = 320.0f;
 constexpr float kQuestionHeightDip = 440.0f;
 
@@ -45,8 +48,8 @@ void formatTime(int64_t ms, wchar_t* out, size_t count) {
   if (local.tm_year == todayTm.tm_year && local.tm_yday == todayTm.tm_yday) {
     swprintf(out, count, L"%02d:%02d", local.tm_hour, local.tm_min);
   } else {
-    swprintf(out, count, L"%02d-%02d %02d:%02d", local.tm_mon + 1, local.tm_mday,
-             local.tm_hour, local.tm_min);
+    swprintf(out, count, L"%02d-%02d %02d:%02d", local.tm_mon + 1, local.tm_mday, local.tm_hour,
+             local.tm_min);
   }
 }
 
@@ -78,9 +81,7 @@ std::wstring cleanText(const std::string& text) {
 }
 
 std::wstring trimWide(std::wstring value) {
-  auto isSpace = [](wchar_t c) {
-    return c == L' ' || c == L'\t' || c == L'\n' || c == L'\r';
-  };
+  auto isSpace = [](wchar_t c) { return c == L' ' || c == L'\t' || c == L'\n' || c == L'\r'; };
   while (!value.empty() && isSpace(value.front())) value.erase(value.begin());
   while (!value.empty() && isSpace(value.back())) value.pop_back();
   return value;
@@ -95,8 +96,8 @@ int measureText(HDC dc, HFONT font, const std::wstring& text, int width) {
   return rect.bottom - rect.top;
 }
 
-void drawText(HDC dc, HFONT font, COLORREF color, const std::wstring& text,
-              const RECT& rect, UINT flags = DT_WORDBREAK | DT_NOPREFIX) {
+void drawText(HDC dc, HFONT font, COLORREF color, const std::wstring& text, const RECT& rect,
+              UINT flags = DT_WORDBREAK | DT_NOPREFIX) {
   HGDIOBJ previous = SelectObject(dc, font);
   SetTextColor(dc, color);
   RECT target = rect;
@@ -124,9 +125,36 @@ void fillSolidRect(HDC dc, const RECT& rect, COLORREF color) {
 
 }  // namespace
 
-int CardWindow::dp(float value) const {
-  return static_cast<int>(std::lround(value * dpi_));
+HFONT CardWindow::cachedFont(int height, int weight) {
+  auto& font = fonts_[{height, weight}];
+  if (!font) font = makeFont(height, weight);
+  return font;
 }
+
+bool CardWindow::interacting() const {
+  POINT point{};
+  RECT rect{};
+  return (edit_ && GetFocus() == edit_) || submitting_ ||
+         (visible_ && GetCursorPos(&point) && GetWindowRect(hwnd_, &rect) &&
+          PtInRect(&rect, point));
+}
+
+bool CardWindow::savePreview(const std::wstring& path) {
+  if (!bits_) return false;
+  GdiFlush();
+  std::vector<unsigned char> pixels(width_ * height_ * 4);
+  auto* source = static_cast<const unsigned char*>(bits_);
+  for (size_t i = 0; i < pixels.size(); i += 4) {
+    unsigned a = source[i + 3];
+    pixels[i + 3] = a;
+    if (a)
+      for (int k = 0; k < 3; ++k)
+        pixels[i + k] = std::min(255u, unsigned(source[i + 2 - k]) * 255 / a);
+  }
+  return writePngRGBA(path, pixels.data(), width_, height_);
+}
+
+int CardWindow::dp(float value) const { return static_cast<int>(std::lround(value * dpi_)); }
 
 bool CardWindow::create(HINSTANCE instance, HWND owner) {
   owner_ = owner;
@@ -138,14 +166,16 @@ bool CardWindow::create(HINSTANCE instance, HWND owner) {
   windowClass.lpszClassName = L"ArknightsPetCard";
   RegisterClassExW(&windowClass);
 
-  hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                          windowClass.lpszClassName, L"Codex Messages", WS_POPUP, 0, 0, 10, 10,
-                          owner, nullptr, instance, this);
+  hwnd_ =
+      CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, windowClass.lpszClassName,
+                      L"Codex Messages", WS_POPUP, 0, 0, 10, 10, owner, nullptr, instance, this);
   return hwnd_ != nullptr;
 }
 
 void CardWindow::destroy() {
   destroyReplyWindow();
+  for (auto item : fonts_) DeleteObject(item.second);
+  fonts_.clear();
   if (hwnd_) {
     DestroyWindow(hwnd_);
     hwnd_ = nullptr;
@@ -163,29 +193,26 @@ void CardWindow::destroy() {
   }
 }
 
-LRESULT CALLBACK CardWindow::windowProc(HWND window, UINT message, WPARAM wParam,
-                                        LPARAM lParam) {
+LRESULT CALLBACK CardWindow::windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
   if (message == WM_NCCREATE) {
     auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
     auto* self = reinterpret_cast<CardWindow*>(create->lpCreateParams);
     if (self) self->hwnd_ = window;
-    SetWindowLongPtrW(window, GWLP_USERDATA,
-                      reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
   }
   auto* self = reinterpret_cast<CardWindow*>(GetWindowLongPtrW(window, GWLP_USERDATA));
   if (self) return self->handle(message, wParam, lParam);
   return DefWindowProcW(window, message, wParam, lParam);
 }
 
-LRESULT CALLBACK CardWindow::replyProc(HWND window, UINT message, WPARAM wParam,
-                                       LPARAM lParam) {
+LRESULT CALLBACK CardWindow::replyProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
   auto* self = reinterpret_cast<CardWindow*>(GetWindowLongPtrW(window, GWLP_USERDATA));
   if (self) return self->handleReply(message, wParam, lParam);
   return DefWindowProcW(window, message, wParam, lParam);
 }
 
-LRESULT CALLBACK CardWindow::editProc(HWND window, UINT message, WPARAM wParam,
-                                      LPARAM lParam, UINT_PTR, DWORD_PTR refData) {
+LRESULT CALLBACK CardWindow::editProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+                                      UINT_PTR, DWORD_PTR refData) {
   auto* self = reinterpret_cast<CardWindow*>(refData);
   if (self) {
     LRESULT result = self->handleEdit(message, wParam, lParam);
@@ -198,12 +225,66 @@ LRESULT CardWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
   switch (message) {
     case WM_NCHITTEST:
       return HTCLIENT;
+    case WM_MOUSEMOVE: {
+      TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
+      TrackMouseEvent(&track);
+      auto* hit = hitAt(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+      int row =
+          hit && (hit->action == Action::Row || hit->action == Action::Option) ? hit->index : -1;
+      if (row != hover_) {
+        hover_ = row;
+        layoutAndPaint();
+      }
+      return 0;
+    }
+    case WM_MOUSELEAVE:
+      if (hover_ != -1) {
+        hover_ = -1;
+        layoutAndPaint();
+      }
+      return 0;
+    case WM_KEYDOWN: {
+      if (wParam == VK_ESCAPE) {
+        SendMessageW(owner_, kDismiss, 0, 0);
+        return 0;
+      }
+      if (submitting_) return 0;
+      if (wParam == VK_NEXT || wParam == VK_PRIOR) {
+        scroll_ += (wParam == VK_NEXT ? 1 : -1) * viewportHeight_;
+        clampScroll();
+        layoutAndPaint();
+        return 0;
+      }
+      if (mode_ == Mode::List && !messages_.empty()) {
+        if (wParam == VK_UP || wParam == VK_DOWN) {
+          hover_ = std::clamp(hover_ + (wParam == VK_DOWN ? 1 : -1), 0, int(messages_.size()) - 1);
+          scroll_ =
+              std::min(hover_ * dp(55), std::max(scroll_, (hover_ + 1) * dp(55) - viewportHeight_));
+          clampScroll();
+          layoutAndPaint();
+        } else if (wParam == VK_RETURN && hover_ >= 0)
+          SendMessageW(owner_, kRowClick, hover_, 0);
+      } else if (mode_ == Mode::Question && currentRequest()) {
+        const auto& q = currentRequest()->questions[questionIndex_];
+        if (wParam == VK_LEFT || wParam == VK_RIGHT)
+          switchQuestion(wParam == VK_LEFT ? -1 : 1);
+        else if (wParam >= '1' && wParam <= '9' && wParam - '1' < q.options.size() && !planMode_)
+          activate({{}, Action::Option, int(wParam - '1')});
+        else if (wParam == VK_RETURN && !(lParam & (1 << 30)) && !planMode_) {
+          if (questionIndex_ + 1 < currentRequest()->questions.size())
+            switchQuestion(1);
+          else if (allAnswered())
+            submit();
+        }
+      }
+      return 0;
+    }
     case WM_MOUSEACTIVATE: {
       POINT point{};
       GetCursorPos(&point);
       ScreenToClient(hwnd_, &point);
       HitRegion* hit = hitAt(point.x, point.y);
-      return hit && hit->action == Action::Custom ? MA_ACTIVATE : MA_NOACTIVATE;
+      return hit && hit->action == Action::Close ? MA_NOACTIVATE : MA_ACTIVATE;
     }
     case WM_ERASEBKGND:
       return 1;
@@ -217,7 +298,7 @@ LRESULT CardWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
       return 0;
     }
     case WM_MOUSEWHEEL: {
-      if (mode_ != Mode::Question || contentHeight_ <= viewportHeight_) return 0;
+      if (contentHeight_ <= viewportHeight_) return 0;
       const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
       scroll_ -= (delta / WHEEL_DELTA) * dp(54);
       clampScroll();
@@ -269,28 +350,28 @@ LRESULT CardWindow::handleReply(UINT message, WPARAM wParam, LPARAM lParam) {
 }
 
 LRESULT CardWindow::handleEdit(UINT message, WPARAM wParam, LPARAM lParam) {
-  if (editPlaceholder_ &&
-      ((message == WM_CHAR && wParam >= L' ') || message == WM_PASTE ||
-       message == WM_IME_STARTCOMPOSITION)) {
+  if (editPlaceholder_ && ((message == WM_CHAR && wParam >= L' ') || message == WM_PASTE ||
+                           message == WM_IME_STARTCOMPOSITION)) {
     editPlaceholder_ = false;
     suppressEditChange_ = true;
     SetWindowTextW(edit_, L"");
     applyRichEditFormat(edit_, 12);
     suppressEditChange_ = false;
   }
+  if (message == WM_CHAR && wParam == 10) return 0;
   if (message == WM_KILLFOCUS && editing_) {
     commitDraft();
     if (GetWindowTextLengthW(edit_) == 0) {
       editPlaceholder_ = true;
       suppressEditChange_ = true;
-      SetWindowTextW(edit_, L"自行回复");
+      SetWindowTextW(edit_, planMode_ ? L"输入修改意见" : L"自行回复");
       applyRichEditFormat(edit_, 12, RGB(151, 164, 184));
       suppressEditChange_ = false;
     }
     layoutAndPaint();
   }
   if (message == WM_KEYDOWN) {
-    if (wParam == VK_RETURN && (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+    if (wParam == VK_RETURN && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
       if (editPlaceholder_ || GetWindowTextLengthW(edit_) == 0) return 0;
       commitDraft();
       SetFocus(hwnd_);
@@ -331,22 +412,27 @@ bool CardWindow::createReplyWindow() {
   cls.lpszClassName = L"ArknightsPetReply";
   RegisterClassExW(&cls);
 
-  replyWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, cls.lpszClassName,
-                                 L"Reply", WS_POPUP | WS_CLIPCHILDREN, 0, 0, 10, 10,
-                                 owner_, nullptr,
-                                 cls.hInstance, this);
-  if (!replyWindow_) return false;
+  replyWindow_ =
+      CreateWindowExW(WS_EX_TOOLWINDOW, cls.lpszClassName, L"Reply", WS_POPUP | WS_CLIPCHILDREN, 0,
+                      0, 10, 10, hwnd_, nullptr, cls.hInstance, this);
+  if (!replyWindow_) {
+    destroyReplyWindow();
+    return false;
+  }
   SetWindowLongPtrW(replyWindow_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
 
-  edit_ = CreateWindowExW(0, MSFTEDIT_CLASS, L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE |
-                              ES_AUTOVSCROLL | ES_LEFT | ES_NOHIDESEL | WS_VSCROLL,
-                          0, 0, 10, 10, replyWindow_, nullptr, cls.hInstance, nullptr);
-  if (!edit_) return false;
+  edit_ = CreateWindowExW(
+      0, MSFTEDIT_CLASS, L"",
+      WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_LEFT | ES_NOHIDESEL | WS_VSCROLL,
+      0, 0, 10, 10, replyWindow_, nullptr, cls.hInstance, nullptr);
+  if (!edit_) {
+    destroyReplyWindow();
+    return false;
+  }
   SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(editFont_), TRUE);
   SendMessageW(edit_, EM_SETLIMITTEXT, 4000, 0);
   SendMessageW(edit_, EM_SETBKGNDCOLOR, 0, RGB(48, 54, 66));
-  SendMessageW(edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-               MAKELPARAM(dp(10), dp(10)));
+  SendMessageW(edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(dp(10), dp(10)));
   applyRichEditFormat(edit_, 12);
   SetWindowSubclass(edit_, editProc, 1, reinterpret_cast<DWORD_PTR>(this));
   return true;
@@ -375,7 +461,7 @@ void CardWindow::destroyReplyWindow() {
 void CardWindow::ensureAnswers() {
   const PendingRequest* request = currentRequest();
   if (!request) return;
-  auto& answers = answers_[request->callId];
+  auto& answers = answers_[{request->threadId, request->callId}];
   answers.resize(request->questions.size());
   for (QuestionAnswer& answer : answers) {
     if (answer.option >= 0) answer.custom.clear();
@@ -390,7 +476,7 @@ const PendingRequest* CardWindow::currentRequest() const {
 std::vector<QuestionAnswer> CardWindow::currentAnswers() const {
   const PendingRequest* request = currentRequest();
   if (!request) return {};
-  auto found = answers_.find(request->callId);
+  auto found = answers_.find({request->threadId, request->callId});
   if (found == answers_.end()) return std::vector<QuestionAnswer>(request->questions.size());
   return found->second;
 }
@@ -398,29 +484,30 @@ std::vector<QuestionAnswer> CardWindow::currentAnswers() const {
 void CardWindow::setMessages(std::vector<SessionMessage> messages, float dpiScale) {
   hideReplyEditor(true);
   planMode_ = false;
+  if (mode_ != Mode::List) {
+    scroll_ = 0;
+    hover_ = -1;
+    submitting_ = false;
+  }
   mode_ = Mode::List;
   messages_ = std::move(messages);
-  if (messages_.size() > kMaxRows) messages_.resize(kMaxRows);
   dpi_ = dpiScale;
-  scroll_ = 0;
-  width_ = dp(kCardWidthDip);
-  height_ = dp(12) * 2 + dp(26) + static_cast<int>(messages_.size()) * dp(46);
-  if (!ensureBitmap(width_, height_)) return;
-  mask_.assign(static_cast<size_t>(width_) * height_, 0);
-  layoutAndPaint();
+  resizeAndPaint();
 }
 
-void CardWindow::setPending(std::vector<PendingRequest> pending, float dpiScale,
-                            bool openView) {
+void CardWindow::setPending(std::vector<PendingRequest> pending, float dpiScale, bool openView) {
+  if (planMode_) hideReplyEditor(true);
   planMode_ = false;
-  const std::string previousCall = currentRequest() ? currentRequest()->callId : std::string();
+  const PendingRequest* previous = currentRequest();
+  const auto previousKey = previous ? std::make_pair(previous->threadId, previous->callId)
+                                    : std::pair<std::string, std::string>{};
   dpi_ = dpiScale;
   pending_ = std::move(pending);
 
-  std::map<std::string, bool> alive;
-  for (const PendingRequest& request : pending_) alive[request.callId] = true;
+  std::set<std::pair<std::string, std::string>> alive;
+  for (const PendingRequest& request : pending_) alive.emplace(request.threadId, request.callId);
   for (auto it = answers_.begin(); it != answers_.end();) {
-    if (!alive.count(it->first)) {
+    if (!alive.count(it->first) && it->first.second.rfind("plan:", 0) != 0) {
       it = answers_.erase(it);
     } else {
       ++it;
@@ -429,14 +516,14 @@ void CardWindow::setPending(std::vector<PendingRequest> pending, float dpiScale,
 
   size_t nextIndex = 0;
   for (size_t i = 0; i < pending_.size(); ++i) {
-    if (!previousCall.empty() && pending_[i].callId == previousCall) {
+    if (pending_[i].threadId == previousKey.first && pending_[i].callId == previousKey.second) {
       nextIndex = i;
       break;
     }
   }
   pendingIndex_ = pending_.empty() ? 0 : std::min(nextIndex, pending_.size() - 1);
-  const std::string nextCall = currentRequest() ? currentRequest()->callId : std::string();
-  if (nextCall != previousCall) {
+  const PendingRequest* request = currentRequest();
+  if (!request || request->threadId != previousKey.first || request->callId != previousKey.second) {
     questionIndex_ = 0;
     scroll_ = 0;
     editing_ = false;
@@ -448,26 +535,16 @@ void CardWindow::setPending(std::vector<PendingRequest> pending, float dpiScale,
 
   if (pending_.empty()) {
     mode_ = Mode::List;
-    width_ = dp(kCardWidthDip);
-    height_ = dp(12) * 2 + dp(26) + static_cast<int>(messages_.size()) * dp(46);
-    ensureBitmap(width_, height_);
   } else if (openView || mode_ == Mode::Question) {
     mode_ = Mode::Question;
-    width_ = dp(kCardWidthDip);
-    height_ = dp(kQuestionHeightDip);
-    ensureBitmap(width_, height_);
   }
   ensureAnswers();
-  const PendingRequest* request = currentRequest();
   if (request && questionIndex_ >= request->questions.size()) questionIndex_ = 0;
-  mask_.assign(static_cast<size_t>(width_) * height_, 0);
-  layoutAndPaint();
-  moveReplyEditor();
+  resizeAndPaint();
 }
 
 void CardWindow::setPlan(const PendingPlan& plan, float dpiScale) {
-  const bool changed = !planMode_ || plan_.planId != plan.planId ||
-                       plan_.threadId != plan.threadId;
+  const bool changed = !planMode_ || plan_.planId != plan.planId || plan_.threadId != plan.threadId;
   if (changed) hideReplyEditor(true);
   plan_ = plan;
   planMode_ = true;
@@ -479,13 +556,13 @@ void CardWindow::setPlan(const PendingPlan& plan, float dpiScale) {
   PendingQuestion question;
   question.id = "plan_action";
   question.header = "计划已完成";
-  question.question = plan.title;
+  question.question = plan.text.empty() ? plan.title : plan.text;
   question.options.push_back({"实施计划", "在 Codex 中执行当前计划"});
   request.questions.push_back(std::move(question));
   pending_.assign(1, std::move(request));
   pendingIndex_ = 0;
   if (changed) {
-    answers_[pending_[0].callId].resize(1);
+    answers_[{plan.threadId, pending_[0].callId}].resize(1);
     questionIndex_ = 0;
     scroll_ = 0;
     submitting_ = false;
@@ -493,11 +570,17 @@ void CardWindow::setPlan(const PendingPlan& plan, float dpiScale) {
     status_.clear();
   }
   mode_ = Mode::Question;
-  width_ = dp(kCardWidthDip);
-  height_ = dp(kQuestionHeightDip);
-  if (!ensureBitmap(width_, height_)) return;
-  mask_.assign(static_cast<size_t>(width_) * height_, 0);
-  layoutAndPaint();
+  resizeAndPaint();
+}
+
+void CardWindow::setDpiScale(float dpiScale) {
+  if (dpi_ == dpiScale) return;
+  scroll_ = static_cast<int>(std::lround(scroll_ * dpiScale / dpi_));
+  dpi_ = dpiScale;
+  if (edit_) {
+    SendMessageW(edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(dp(10), dp(10)));
+  }
+  if (bitmap_) resizeAndPaint();
 }
 
 void CardWindow::showPending(size_t index) {
@@ -507,16 +590,26 @@ void CardWindow::showPending(size_t index) {
   questionIndex_ = 0;
   scroll_ = 0;
   mode_ = Mode::Question;
-  width_ = dp(kCardWidthDip);
-  height_ = dp(kQuestionHeightDip);
-  ensureBitmap(width_, height_);
   ensureAnswers();
-  mask_.assign(static_cast<size_t>(width_) * height_, 0);
+  resizeAndPaint();
+}
+
+void CardWindow::resizeAndPaint() {
+  const int width = dp(kCardWidthDip);
+  const int height = mode_ == Mode::Question
+                         ? dp(kQuestionHeightDip)
+                         : std::min(dp(440), dp(62) + std::max(1, int(messages_.size())) * dp(55));
+  if (!ensureBitmap(width, height)) {
+    hide();
+    return;
+  }
+  mask_.resize(static_cast<size_t>(width_) * height_);
   layoutAndPaint();
 }
 
 bool CardWindow::ensureBitmap(int width, int height) {
   if (width == width_ && height == height_ && bitmap_) return true;
+  background_.clear();
   if (bitmap_) {
     if (dc_ && previous_) SelectObject(dc_, previous_);
     DeleteObject(bitmap_);
@@ -544,9 +637,13 @@ bool CardWindow::ensureBitmap(int width, int height) {
 void CardWindow::paintPanelBackground() {
   if (!bits_) return;
   auto* pixels = static_cast<uint32_t*>(bits_);
+  if (!background_.empty()) {
+    memcpy(bits_, background_.data(), background_.size());
+    return;
+  }
   const int w = width_;
   const int h = height_;
-  const float radius = 12.0f * dpi_;
+  const float radius = 2.0f * dpi_;
   const float inset = 6.0f * dpi_;
   const float left = inset;
   const float top = inset * 0.5f;
@@ -557,17 +654,24 @@ void CardWindow::paintPanelBackground() {
     for (int x = 0; x < w; ++x) {
       const float px = x + 0.5f;
       const float py = y + 0.5f;
-      const float distance = sdRoundRect(px, py, left, top, right, bottom, radius);
+      const float cut =
+          std::max((px - right) + (top - py), (left - px) + (py - bottom)) + 12 * dpi_;
+      const float distance =
+          std::max(cut * .707f, sdRoundRect(px, py, left, top, right, bottom, radius));
       const float panel = std::clamp(0.5f - distance, 0.0f, 1.0f);
       const float shadowDistance =
-          sdRoundRect(px, py - 4 * dpi_, left - 4 * dpi_, top, right + 4 * dpi_,
-                      bottom + 6 * dpi_, radius + 4 * dpi_);
+          sdRoundRect(px, py - 4 * dpi_, left - 4 * dpi_, top, right + 4 * dpi_, bottom + 6 * dpi_,
+                      radius + 4 * dpi_);
       const float shadow =
           std::clamp((2.0f * dpi_ - shadowDistance) / (10.0f * dpi_), 0.0f, 1.0f) * 0.45f;
       const float alpha = panel * 0.95f + shadow * (1.0f - panel);
-      float r = 17.0f;
-      float g = 19.0f;
-      float b = 24.0f;
+      float tone = py < dp(46) ? 12.f : 0.f;
+      float r = 19 + tone, g = 23 + tone, b = 28 + tone;
+      if (py < dp(6) && px < dp(64)) {
+        r = 255;
+        g = 202;
+        b = 74;
+      }
       if (panel > 0.0f && distance > -1.2f * dpi_) {
         r += (255.0f - r) * 0.09f;
         g += (255.0f - g) * 0.09f;
@@ -583,102 +687,82 @@ void CardWindow::paintPanelBackground() {
       mask_[static_cast<size_t>(y) * w + x] = alphaByte;
     }
   }
+  auto* src = static_cast<unsigned char*>(bits_);
+  background_.assign(src, src + size_t(width_) * height_ * 4);
 }
 
 void CardWindow::paintList() {
   paintPanelBackground();
   hits_.clear();
-  const int padding = dp(12);
-  const int headerHeight = dp(26);
-  const int rowHeight = dp(46);
-  const int dotRadius = dp(4);
-  const int dotX = padding + dp(6);
-
-  for (size_t i = 0; i < messages_.size(); ++i) {
-    const SessionMessage& message = messages_[i];
-    const int rowTop = padding + headerHeight + static_cast<int>(i) * rowHeight;
-    const int cy = rowTop + rowHeight / 2;
-    unsigned char cr = 139, cg = 147, cb = 165;
-    if (message.status == SessionStatus::Waiting) {
-      cr = 255;
-      cg = 200;
-      cb = 87;
-    } else if (message.status == SessionStatus::Running) {
-      cr = 89;
-      cg = 167;
-      cb = 255;
-    } else if (message.status == SessionStatus::Done) {
-      cr = 110;
-      cg = 231;
-      cb = 168;
-    }
-    auto* pixels = static_cast<uint32_t*>(bits_);
-    for (int y = cy - dotRadius - 1; y <= cy + dotRadius + 1; ++y) {
-      if (y < 0 || y >= height_) continue;
-      for (int x = dotX - dotRadius - 1; x <= dotX + dotRadius + 1; ++x) {
-        if (x < 0 || x >= width_) continue;
-        const float dx = static_cast<float>(x) + 0.5f - dotX;
-        const float dy = static_cast<float>(y) + 0.5f - cy;
-        const float distance = std::sqrt(dx * dx + dy * dy);
-        const float coverage = std::clamp(dotRadius + 0.5f - distance, 0.0f, 1.0f);
-        if (coverage <= 0.0f) continue;
-        auto* out = reinterpret_cast<unsigned char*>(&pixels[y * width_ + x]);
-        out[0] = static_cast<unsigned char>(out[0] * (1 - coverage) + cb * coverage);
-        out[1] = static_cast<unsigned char>(out[1] * (1 - coverage) + cg * coverage);
-        out[2] = static_cast<unsigned char>(out[2] * (1 - coverage) + cr * coverage);
-      }
-    }
-    if (i + 1 < messages_.size()) {
-      const int lineY = rowTop + rowHeight;
-      for (int x = padding; x < width_ - padding; ++x) {
-        if (lineY < 0 || lineY >= height_) continue;
-        auto* out = reinterpret_cast<unsigned char*>(&pixels[lineY * width_ + x]);
-        out[0] = static_cast<unsigned char>(out[0] * 0.94f + 255 * 0.06f);
-        out[1] = static_cast<unsigned char>(out[1] * 0.94f + 255 * 0.06f);
-        out[2] = static_cast<unsigned char>(out[2] * 0.94f + 255 * 0.06f);
-      }
-    }
-    RECT rowRect{padding, rowTop, width_ - padding, rowTop + rowHeight};
-    addHit(rowRect, Action::Row, static_cast<int>(i));
-  }
-
   SetBkMode(dc_, TRANSPARENT);
-  HFONT titleFont = makeFont(dp(11), FW_SEMIBOLD);
-  drawText(dc_, titleFont, RGB(139, 147, 165), L"Codex 会话",
-           RECT{padding + dp(4), padding + dp(1), width_ - padding, padding + headerHeight},
-           DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-
-  HFONT nameFont = makeFont(dp(12), FW_SEMIBOLD);
-  HFONT subFont = makeFont(dp(10), FW_NORMAL);
-  const int textLeft = dotX + dotRadius + dp(10);
-  for (size_t i = 0; i < messages_.size(); ++i) {
-    const SessionMessage& message = messages_[i];
-    const int rowTop = padding + headerHeight + static_cast<int>(i) * rowHeight;
-    drawText(dc_, nameFont, RGB(233, 237, 245), cleanText(message.title),
-             RECT{textLeft, rowTop + dp(5), width_ - padding, rowTop + dp(24)},
-             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-    wchar_t time[32]{};
-    int64_t stamp = message.startedAt;
-    if (message.status == SessionStatus::Done) stamp = message.completedAt;
-    formatTime(stamp, time, 32);
-    std::wstring sub;
-    if (message.status == SessionStatus::Waiting) {
-      sub = std::wstring(L"等待回答 · ") + time;
-    } else if (message.status == SessionStatus::Running) {
-      sub = std::wstring(L"运行中 · ") + time;
-    } else if (message.status == SessionStatus::Done) {
-      sub = std::wstring(L"已完成 · ") + time;
-    } else {
-      sub = time;
+  const auto label = cachedFont(dp(11), FW_SEMIBOLD);
+  const auto title = cachedFont(dp(13), FW_SEMIBOLD);
+  const auto meta = cachedFont(dp(11), FW_NORMAL);
+  const UINT line = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+  drawText(dc_, title, ink, L"会话动态", {dp(20), dp(7), dp(95), dp(45)}, line);
+  drawText(dc_, label, muted, L"CODEX   /   " + std::to_wstring(messages_.size()),
+           {dp(96), dp(9), dp(220), dp(45)}, line);
+  RECT close{width_ - dp(48), dp(10), width_ - dp(12), dp(43)};
+  drawText(dc_, cachedFont(dp(18), FW_NORMAL), ink, L"×", close, line | DT_CENTER);
+  addHit(close, Action::Close);
+  int top = dp(50), row = dp(55);
+  viewportHeight_ = height_ - top - dp(12);
+  contentHeight_ = int(messages_.size()) * row;
+  clampScroll();
+  int saved = SaveDC(dc_);
+  IntersectClipRect(dc_, dp(12), top, width_ - dp(12), top + viewportHeight_);
+  if (messages_.empty())
+    drawText(dc_, title, muted, L"暂无会话动态", {0, top, width_, top + viewportHeight_},
+             line | DT_CENTER);
+  for (int i = scroll_ / row; i < int(messages_.size()); ++i) {
+    const int y = top + i * row - scroll_;
+    if (y >= top + viewportHeight_) break;
+    const auto& m = messages_[i];
+    COLORREF color;
+    const wchar_t* status;
+    switch (m.status) {
+      case SessionStatus::Waiting:
+        color = gold;
+        status = L"等待回答";
+        break;
+      case SessionStatus::Failed:
+        color = RGB(255, 115, 100);
+        status = L"执行失败";
+        break;
+      case SessionStatus::Running:
+        color = RGB(97, 189, 255);
+        status = L"运行中";
+        break;
+      default:
+        color = RGB(95, 228, 190);
+        status = L"已完成";
+        break;
     }
-    drawText(dc_, subFont, RGB(139, 147, 165), sub,
-             RECT{textLeft, rowTop + dp(24), width_ - padding, rowTop + dp(41)},
-             DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    RECT rect{dp(14), y + dp(2), width_ - dp(14), y + row - dp(2)};
+    fillSolidRect(dc_, rect, i == hover_ ? RGB(46, 56, 66) : RGB(30, 36, 43));
+    fillSolidRect(dc_, {dp(14), y + dp(11), dp(17), y + row - dp(11)}, color);
+    drawText(dc_, title, ink, cleanText(m.title), {dp(28), y + dp(6), width_ - dp(40), y + dp(29)},
+             line);
+    drawText(dc_, label, color, status, {dp(28), y + dp(28), dp(108), y + dp(47)}, line);
+    wchar_t time[32]{};
+    formatTime(m.sortTime(), time, 32);
+    drawText(dc_, meta, muted, time, {dp(105), y + dp(28), width_ - dp(42), y + dp(47)},
+             line | DT_RIGHT);
+    drawText(dc_, title, muted, L"›", {width_ - dp(37), y, width_ - dp(19), y + row},
+             line | DT_CENTER);
+    rect.top = std::max(rect.top, LONG(top));
+    rect.bottom = std::min(rect.bottom, LONG(top + viewportHeight_));
+    addHit(rect, Action::Row, i);
   }
-  DeleteObject(titleFont);
-  DeleteObject(nameFont);
-  DeleteObject(subFont);
-
+  RestoreDC(dc_, saved);
+  if (contentHeight_ > viewportHeight_) {
+    const int start = top + scroll_ * viewportHeight_ / contentHeight_;
+    const int len = std::max(dp(12), viewportHeight_ * viewportHeight_ / contentHeight_);
+    fillSolidRect(
+        dc_,
+        {width_ - dp(12), start, width_ - dp(10), std::min(start + len, top + viewportHeight_)},
+        muted);
+  }
   auto* pixels = static_cast<uint32_t*>(bits_);
   for (size_t i = 0; i < static_cast<size_t>(width_) * height_; ++i) {
     auto* out = reinterpret_cast<unsigned char*>(&pixels[i]);
@@ -717,39 +801,42 @@ void CardWindow::paintQuestion() {
   contentRect_ = RECT{bodyLeft, bodyTop, bodyRight, bodyBottom};
   customRect_ = RECT{};
 
+  RECT close{width_ - dp(37), dp(9), width_ - dp(11), dp(31)};
+  drawText(dc_, cachedFont(dp(17), FW_NORMAL), ink, L"×", close,
+           DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+  addHit(close, Action::Close);
   if (pending_.size() > 1) {
-    RECT leftArrow{width_ - padding - dp(70), padding + dp(2), width_ - padding - dp(50),
+    RECT leftArrow{width_ - padding - dp(98), padding + dp(2), width_ - padding - dp(78),
                    padding + dp(20)};
-    RECT rightArrow{width_ - padding - dp(24), padding + dp(2), width_ - padding - dp(4),
+    RECT rightArrow{width_ - padding - dp(60), padding + dp(2), width_ - padding - dp(40),
                     padding + dp(20)};
     fillRoundRect(dc_, leftArrow, dp(5), RGB(34, 38, 48));
     fillRoundRect(dc_, rightArrow, dp(5), RGB(34, 38, 48));
-    HFONT arrowFont = makeFont(dp(11), FW_SEMIBOLD);
+    HFONT arrowFont = cachedFont(dp(12), FW_SEMIBOLD);
     drawText(dc_, arrowFont, RGB(205, 214, 232), L"‹",
              RECT{leftArrow.left, leftArrow.top, leftArrow.right, leftArrow.bottom},
              DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
     drawText(dc_, arrowFont, RGB(205, 214, 232), L"›",
              RECT{rightArrow.left, rightArrow.top, rightArrow.right, rightArrow.bottom},
              DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
-    DeleteObject(arrowFont);
     addHit(leftArrow, Action::SwitchPending, -1);
     addHit(rightArrow, Action::SwitchPending, 1);
   }
 
-  HFONT titleFont = makeFont(dp(11), FW_SEMIBOLD);
-  HFONT subFont = makeFont(dp(10), FW_NORMAL);
+  HFONT titleFont = cachedFont(dp(12), FW_SEMIBOLD);
+  HFONT subFont = cachedFont(dp(11), FW_NORMAL);
   wchar_t progress[64]{};
-  if (planMode_) wcscpy(progress, L"计划已就绪");
-  else swprintf(progress, 64, L"计划询问  %zu/%zu", pendingIndex_ + 1, pending_.size());
+  if (planMode_)
+    wcscpy(progress, L"计划已就绪");
+  else
+    swprintf(progress, 64, L"等待回答    %zu / %zu", pendingIndex_ + 1, pending_.size());
   drawText(dc_, titleFont, RGB(255, 200, 87), progress,
            RECT{padding + dp(2), padding, width_ - padding - dp(72), padding + dp(18)},
            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-  drawText(dc_, subFont, RGB(139, 147, 165), cleanText(request->title),
-           RECT{padding + dp(2), padding + dp(18), width_ - padding - dp(40),
-                padding + dp(38)},
+  drawText(dc_, subFont, muted, cleanText(request->title),
+           RECT{padding + dp(2), padding + dp(18), width_ - padding - dp(40), padding + dp(38)},
            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-  RECT openRect{width_ - padding - dp(38), padding + dp(16), width_ - padding,
-                padding + dp(36)};
+  RECT openRect{width_ - padding - dp(38), padding + dp(16), width_ - padding, padding + dp(36)};
   fillRoundRect(dc_, openRect, dp(5), RGB(33, 37, 47));
   drawText(dc_, subFont, RGB(180, 194, 217), L"打开",
            RECT{openRect.left, openRect.top, openRect.right, openRect.bottom},
@@ -757,19 +844,19 @@ void CardWindow::paintQuestion() {
   addHit(openRect, Action::HeaderOpen);
 
   const PendingQuestion& question = request->questions[questionIndex_];
-  auto& answers = answers_[request->callId];
+  auto& answers = answers_[{request->threadId, request->callId}];
   const QuestionAnswer& answer = answers[questionIndex_];
-  HFONT metaFont = makeFont(dp(10), FW_NORMAL);
-  HFONT questionFont = makeFont(dp(12), FW_NORMAL);
-  HFONT questionHeadFont = makeFont(dp(12), FW_SEMIBOLD);
-  HFONT optionFont = makeFont(dp(11), FW_SEMIBOLD);
-  HFONT optionDescFont = makeFont(dp(10), FW_NORMAL);
+  HFONT metaFont = cachedFont(dp(11), FW_NORMAL);
+  HFONT questionFont = cachedFont(dp(13), FW_NORMAL);
+  HFONT questionHeadFont = cachedFont(dp(13), FW_SEMIBOLD);
+  HFONT optionFont = cachedFont(dp(12), FW_SEMIBOLD);
+  HFONT optionDescFont = cachedFont(dp(11), FW_NORMAL);
   const int textWidth = bodyRight - bodyLeft - dp(10);
 
   int cursor = 0;
   wchar_t qmeta[64]{};
-  if (!planMode_) swprintf(qmeta, 64, L"第 %zu / %zu 题", questionIndex_ + 1,
-                            request->questions.size());
+  if (!planMode_)
+    swprintf(qmeta, 64, L"第 %zu / %zu 题", questionIndex_ + 1, request->questions.size());
   const int metaHeight = measureText(dc_, metaFont, qmeta, textWidth);
   cursor += metaHeight + dp(5);
   int headerHeightText = 0;
@@ -794,13 +881,13 @@ void CardWindow::paintQuestion() {
     OptionLayout layout;
     layout.index = static_cast<int>(i);
     layout.top = cursor;
-    layout.labelHeight = measureText(dc_, optionFont, cleanText(option.label),
-                                     textWidth - dp(28));
-    layout.descHeight = option.description.empty()
-                            ? 0
-                            : measureText(dc_, optionDescFont, cleanText(option.description),
-                                          textWidth - dp(28));
-    layout.height = dp(14) + layout.labelHeight + (layout.descHeight ? dp(4) + layout.descHeight : 0);
+    layout.labelHeight = measureText(dc_, optionFont, cleanText(option.label), textWidth - dp(28));
+    layout.descHeight =
+        option.description.empty()
+            ? 0
+            : measureText(dc_, optionDescFont, cleanText(option.description), textWidth - dp(28));
+    layout.height =
+        dp(14) + layout.labelHeight + (layout.descHeight ? dp(4) + layout.descHeight : 0);
     layout.height = std::max(layout.height, dp(40));
     cursor += layout.height + dp(6);
     optionLayouts.push_back(layout);
@@ -808,8 +895,8 @@ void CardWindow::paintQuestion() {
 
   const int customTop = cursor;
   const bool customSelected = answer.option < 0 && !answer.custom.empty();
-  const int measuredEdit = dp(20) + measureText(dc_, questionFont,
-                             cleanText(answer.custom), textWidth - dp(18));
+  const int measuredEdit =
+      dp(20) + measureText(dc_, questionFont, cleanText(answer.custom), textWidth - dp(18));
   editOverflow_ = measuredEdit > dp(160);
   editHeight_ = std::clamp(measuredEdit, dp(64), dp(160));
   const int customHeight = editHeight_;
@@ -823,7 +910,7 @@ void CardWindow::paintQuestion() {
   const int scrolledTop = bodyTop - scroll_;
   int saved = SaveDC(dc_);
   IntersectClipRect(dc_, bodyLeft, bodyTop, bodyRight, bodyBottom);
-  drawText(dc_, metaFont, RGB(139, 147, 165), qmeta,
+  drawText(dc_, metaFont, muted, qmeta,
            RECT{bodyLeft, scrolledTop, bodyRight, scrolledTop + metaHeight});
   int y = scrolledTop + metaHeight + dp(5);
   if (!question.header.empty()) {
@@ -840,13 +927,16 @@ void CardWindow::paintQuestion() {
     const int top = scrolledTop + layout.top;
     RECT card{bodyLeft, top, bodyRight, top + layout.height};
     const bool selected = answer.option == layout.index;
-    fillRoundRect(dc_, card, dp(7), selected ? RGB(48, 46, 37) : RGB(29, 33, 42));
+    fillRoundRect(dc_, card, dp(2),
+                  selected                 ? RGB(64, 54, 34)
+                  : hover_ == layout.index ? RGB(43, 53, 63)
+                                           : RGB(31, 38, 46));
     const int radioX = bodyLeft + dp(13);
     const int radioY = top + dp(16);
     HBRUSH radioBrush = CreateSolidBrush(selected ? RGB(255, 200, 87) : RGB(74, 82, 99));
     HGDIOBJ oldBrush = SelectObject(dc_, radioBrush);
-    HPEN radioPen = CreatePen(PS_SOLID, std::max(1, dp(1)),
-                              selected ? RGB(255, 200, 87) : RGB(85, 94, 112));
+    HPEN radioPen =
+        CreatePen(PS_SOLID, std::max(1, dp(1)), selected ? RGB(255, 200, 87) : RGB(85, 94, 112));
     HGDIOBJ oldPen = SelectObject(dc_, radioPen);
     Ellipse(dc_, radioX - dp(5), radioY - dp(5), radioX + dp(5), radioY + dp(5));
     SelectObject(dc_, oldPen);
@@ -864,14 +954,13 @@ void CardWindow::paintQuestion() {
       DeleteObject(innerPen);
       DeleteObject(inner);
     }
-    drawText(dc_, optionFont, selected ? RGB(255, 226, 160) : RGB(233, 237, 245),
-             cleanText(option.label),
-             RECT{bodyLeft + dp(26), top + dp(8), bodyRight - dp(6),
-                  top + dp(8) + layout.labelHeight});
+    drawText(
+        dc_, optionFont, selected ? RGB(255, 226, 160) : RGB(233, 237, 245),
+        cleanText(option.label),
+        RECT{bodyLeft + dp(26), top + dp(8), bodyRight - dp(6), top + dp(8) + layout.labelHeight});
     if (!option.description.empty()) {
-      drawText(dc_, optionDescFont, RGB(139, 147, 165), cleanText(option.description),
-               RECT{bodyLeft + dp(26), top + dp(8) + layout.labelHeight + dp(4),
-                    bodyRight - dp(6),
+      drawText(dc_, optionDescFont, muted, cleanText(option.description),
+               RECT{bodyLeft + dp(26), top + dp(8) + layout.labelHeight + dp(4), bodyRight - dp(6),
                     top + dp(8) + layout.labelHeight + dp(4) + layout.descHeight});
     }
     RECT clipped{card.left, std::max(static_cast<int>(card.top), bodyTop), card.right,
@@ -883,6 +972,10 @@ void CardWindow::paintQuestion() {
     const int top = scrolledTop + customTop;
     RECT card{bodyLeft, top, bodyRight, top + customHeight};
     fillRoundRect(dc_, card, dp(7), customSelected ? RGB(61, 65, 68) : RGB(48, 54, 66));
+    if (!hwnd_)
+      drawText(dc_, optionFont, muted, planMode_ ? L"输入修改意见" : L"自行回复",
+               {bodyLeft + dp(10), top + dp(8), bodyRight - dp(10), top + dp(32)},
+               DT_SINGLELINE | DT_VCENTER);
     customRect_ = card;
     RECT clipped{card.left, std::max(static_cast<int>(card.top), bodyTop), card.right,
                  std::min(static_cast<int>(card.bottom), bodyBottom)};
@@ -920,8 +1013,8 @@ void CardWindow::paintQuestion() {
   RECT primaryRect{primaryLeft, buttonY, primaryLeft + primaryWidth, buttonY + buttonHeight};
   const bool canPrev = questionIndex_ > 0 && !submitting_;
   const bool isLast = questionIndex_ + 1 >= request->questions.size();
-  const bool canPrimary = !submitting_ && (planMode_ ? !answer.custom.empty()
-                                                         : (!isLast || allAnswered()));
+  const bool canPrimary =
+      !submitting_ && (planMode_ ? !answer.custom.empty() : (!isLast || allAnswered()));
 
   fillRoundRect(dc_, listRect, dp(6), RGB(33, 37, 47));
   drawText(dc_, subFont, RGB(190, 200, 220), L"清单",
@@ -929,30 +1022,21 @@ void CardWindow::paintQuestion() {
            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
   addHit(listRect, Action::ShowList);
 
-  fillRoundRect(dc_, prevRect, dp(6), canPrev ? RGB(33, 37, 47) : RGB(27, 30, 37));
+  fillRoundRect(dc_, prevRect, dp(2), canPrev ? RGB(33, 37, 47) : RGB(27, 30, 37));
   drawText(dc_, subFont, canPrev ? RGB(190, 200, 220) : RGB(83, 90, 104), L"上一题",
            RECT{prevRect.left, prevRect.top, prevRect.right, prevRect.bottom},
            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
   if (canPrev) addHit(prevRect, Action::Previous);
 
-  fillRoundRect(dc_, primaryRect, dp(6),
-                canPrimary ? RGB(65, 88, 122) : RGB(31, 36, 47));
-  std::wstring primaryText = submitting_ ? L"提交中…"
+  fillRoundRect(dc_, primaryRect, dp(2), canPrimary ? gold : RGB(31, 36, 47));
+  std::wstring primaryText =
+      submitting_ ? L"提交中…"
       : planMode_ ? L"发送修改意见"
-      : (isLast ? (allAnswered() ? L"提交回答" : L"还有未答题目") : L"下一题");
-  drawText(dc_, titleFont, canPrimary ? RGB(232, 241, 255) : RGB(104, 114, 134),
-           primaryText,
+                  : (isLast ? (allAnswered() ? L"提交回答" : L"还有未答题目") : L"下一题");
+  drawText(dc_, titleFont, canPrimary ? RGB(21, 24, 27) : RGB(104, 114, 134), primaryText,
            RECT{primaryRect.left, primaryRect.top, primaryRect.right, primaryRect.bottom},
            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
   if (canPrimary) addHit(primaryRect, (isLast || planMode_) ? Action::Submit : Action::Next);
-
-  DeleteObject(metaFont);
-  DeleteObject(questionFont);
-  DeleteObject(questionHeadFont);
-  DeleteObject(optionFont);
-  DeleteObject(optionDescFont);
-  DeleteObject(titleFont);
-  DeleteObject(subFont);
 
   auto* pixels = static_cast<uint32_t*>(bits_);
   for (size_t i = 0; i < static_cast<size_t>(width_) * height_; ++i) {
@@ -972,7 +1056,7 @@ void CardWindow::layoutAndPaint(bool presentNow) {
   } else {
     paintList();
   }
-  if (presentNow) present();
+  if (presentNow && visible_) present();
   moveReplyEditor();
 }
 
@@ -995,7 +1079,8 @@ void CardWindow::present() {
 
 void CardWindow::show(int x, int y) {
   if (!hwnd_ || !bits_) return;
-  SetWindowPos(hwnd_, HWND_TOPMOST, x, y, width_, height_, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  SetWindowPos(hwnd_, nullptr, x, y, width_, height_,
+               SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
   present();
   visible_ = true;
   moveReplyEditor();
@@ -1003,7 +1088,7 @@ void CardWindow::show(int x, int y) {
 
 void CardWindow::moveTo(int x, int y) {
   if (!hwnd_ || !visible_) return;
-  SetWindowPos(hwnd_, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+  SetWindowPos(hwnd_, nullptr, x, y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
   moveReplyEditor();
 }
 
@@ -1031,11 +1116,12 @@ void CardWindow::commitDraft() {
   if (!edit_ || !editing_ || editPlaceholder_) return;
   const int length = GetWindowTextLengthW(edit_);
   std::wstring value(static_cast<size_t>(length + 1), L'\0');
-  if (length > 0) GetWindowTextW(edit_, value.data(), length + 1);
+  const int copied = GetWindowTextW(edit_, value.data(), length + 1);
+  value.resize(static_cast<size_t>(copied));
   value = trimWide(value);
-  PendingRequest* request = const_cast<PendingRequest*>(currentRequest());
+  const PendingRequest* request = currentRequest();
   if (!request || questionIndex_ >= request->questions.size()) return;
-  auto& answers = answers_[request->callId];
+  auto& answers = answers_[{request->threadId, request->callId}];
   if (questionIndex_ >= answers.size()) return;
   QuestionAnswer& answer = answers[questionIndex_];
   if (value.empty()) {
@@ -1058,21 +1144,20 @@ void CardWindow::moveReplyEditor() {
   if (!createReplyWindow()) return;
   EnableWindow(edit_, !submitting_);
   if (!editing_) {
-    const auto& answers = answers_[request->callId];
-    const std::wstring value = questionIndex_ < answers.size()
-                                   ? cleanText(answers[questionIndex_].custom) : L"";
+    const auto& answers = answers_[{request->threadId, request->callId}];
+    const std::wstring value =
+        questionIndex_ < answers.size() ? cleanText(answers[questionIndex_].custom) : L"";
     editPlaceholder_ = value.empty();
     suppressEditChange_ = true;
-    SetWindowTextW(edit_, editPlaceholder_ ? (planMode_ ? L"输入修改意见" : L"自行回复")
-                                           : value.c_str());
-    applyRichEditFormat(edit_, 12, editPlaceholder_ ? RGB(151, 164, 184)
-                                                       : RGB(255, 255, 255));
+    SetWindowTextW(edit_,
+                   editPlaceholder_ ? (planMode_ ? L"输入修改意见" : L"自行回复") : value.c_str());
+    applyRichEditFormat(edit_, 12, editPlaceholder_ ? RGB(151, 164, 184) : RGB(255, 255, 255));
     suppressEditChange_ = false;
     editing_ = true;
   }
   if (!visible_) return;
-  RECT box{customRect_.left + dp(2), customRect_.top + dp(2),
-           customRect_.right - dp(2), customRect_.bottom - dp(2)};
+  RECT box{customRect_.left + dp(2), customRect_.top + dp(2), customRect_.right - dp(2),
+           customRect_.bottom - dp(2)};
   RECT clipped{};
   if (!IntersectRect(&clipped, &box, &contentRect_)) {
     ShowWindow(replyWindow_, SW_HIDE);
@@ -1089,8 +1174,8 @@ void CardWindow::moveReplyEditor() {
   DeleteObject(crop);
   SetWindowRgn(replyWindow_, rounded, FALSE);
   ShowScrollBar(edit_, SB_VERT, editOverflow_);
-  SetWindowPos(replyWindow_, HWND_TOPMOST, cardRect.left + box.left, cardRect.top + box.top,
-               boxWidth, boxHeight, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  SetWindowPos(replyWindow_, nullptr, cardRect.left + box.left, cardRect.top + box.top, boxWidth,
+               boxHeight, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 void CardWindow::addHit(const RECT& rect, Action action, int index) {
@@ -1104,8 +1189,7 @@ void CardWindow::addHit(const RECT& rect, Action action, int index) {
 
 CardWindow::HitRegion* CardWindow::hitAt(int x, int y) {
   for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
-    if (x >= it->rect.left && x < it->rect.right && y >= it->rect.top &&
-        y < it->rect.bottom) {
+    if (x >= it->rect.left && x < it->rect.right && y >= it->rect.top && y < it->rect.bottom) {
       return &*it;
     }
   }
@@ -1113,7 +1197,7 @@ CardWindow::HitRegion* CardWindow::hitAt(int x, int y) {
 }
 
 void CardWindow::activate(const HitRegion& hit) {
-  if (submitting_ && hit.action != Action::HeaderOpen) return;
+  if (submitting_ && hit.action != Action::HeaderOpen && hit.action != Action::Close) return;
   if (!submitting_ && hit.action != Action::Submit && hit.action != Action::HeaderOpen) {
     if (!error_.empty() || !status_.empty()) {
       error_.clear();
@@ -1121,6 +1205,9 @@ void CardWindow::activate(const HitRegion& hit) {
     }
   }
   switch (hit.action) {
+    case Action::Close:
+      SendMessageW(owner_, kDismiss, 0, 0);
+      break;
     case Action::Row:
       if (hit.index >= 0 && hit.index < static_cast<int>(messages_.size())) {
         if (owner_) SendMessageW(owner_, kRowClick, static_cast<WPARAM>(hit.index), 0);
@@ -1141,9 +1228,9 @@ void CardWindow::activate(const HitRegion& hit) {
         break;
       }
       hideReplyEditor(true);
-      PendingRequest* request = const_cast<PendingRequest*>(currentRequest());
+      const PendingRequest* request = currentRequest();
       if (!request) break;
-      auto& answers = answers_[request->callId];
+      auto& answers = answers_[{request->threadId, request->callId}];
       if (questionIndex_ >= answers.size()) break;
       answers[questionIndex_].option = hit.index;
       answers[questionIndex_].custom.clear();
@@ -1223,12 +1310,13 @@ void CardWindow::submit() {
 bool CardWindow::allAnswered() const {
   const PendingRequest* request = currentRequest();
   if (!request || request->questions.empty()) return false;
-  auto found = answers_.find(request->callId);
+  auto found = answers_.find({request->threadId, request->callId});
   if (found == answers_.end() || found->second.size() != request->questions.size()) return false;
   for (size_t i = 0; i < found->second.size(); ++i) {
     const QuestionAnswer& answer = found->second[i];
     const PendingQuestion& question = request->questions[i];
-    if (answer.option >= 0 && static_cast<size_t>(answer.option) < question.options.size()) continue;
+    if (answer.option >= 0 && static_cast<size_t>(answer.option) < question.options.size())
+      continue;
     if (question.isOther && !answer.custom.empty()) continue;
     return false;
   }
@@ -1240,9 +1328,7 @@ void CardWindow::clampScroll() {
   scroll_ = std::clamp(scroll_, 0, maxScroll);
 }
 
-void CardWindow::resetScroll() {
-  scroll_ = 0;
-}
+void CardWindow::resetScroll() { scroll_ = 0; }
 
 void CardWindow::setSubmitting(bool submitting) {
   submitting_ = submitting;

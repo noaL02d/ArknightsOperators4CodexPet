@@ -9,36 +9,36 @@
         --panel: #171a21;
         --line: #262b36;
         --text: #e6eaf3;
-        --muted: #8b93a5;
-        --accent: #7fd7ff;
+        --muted: #a4b1bf;
+        --accent: #ffca4a;
       }
       * { box-sizing: border-box; }
       html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
         font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; overflow: hidden; }
       #app { display: flex; height: 100%; }
-      #side { width: 268px; flex: none; background: var(--panel); border-right: 1px solid var(--line);
+      #side { width: 296px; flex: none; background: var(--panel); border-right: 1px solid var(--line);
         padding: 14px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
       h1 { font-size: 13px; margin: 0; letter-spacing: 1px; }
-      .hint { font-size: 10px; color: var(--muted); line-height: 1.5; }
-      .label { font-size: 10px; color: var(--muted); letter-spacing: 1px; margin-bottom: 4px; }
+      .hint { font-size: 11px; color: var(--muted); line-height: 1.5; }
+      .label { font-size: 11px; color: var(--muted); letter-spacing: 1px; margin-bottom: 4px; }
       .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
       button { font-family: inherit; font-size: 11px; color: var(--text); background: #1f232c;
-        border: 1px solid var(--line); border-radius: 7px; padding: 7px 8px; cursor: pointer; }
+        border: 1px solid var(--line); border-radius: 2px; padding: 7px 8px; cursor: pointer; }
       button:hover { border-color: #3b4250; }
-      button.active { border-color: var(--accent); background: rgba(127, 215, 255, 0.14); color: #dff6ff; }
+      button.active { border-color: var(--accent); background: rgba(255, 202, 74, 0.12); color: #ffdd91; }
       select, input[type="range"] { width: 100%; font-family: inherit; font-size: 11px;
-        background: #1f232c; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px; }
+        background: #1f232c; color: var(--text); border: 1px solid var(--line); border-radius: 2px; padding: 4px; }
       .row { display: flex; gap: 6px; align-items: center; }
       .row > * { flex: 1; }
       .vals { font-size: 11px; color: var(--muted); line-height: 1.6; font-variant-numeric: tabular-nums; }
       .vals b { color: var(--text); font-weight: 600; }
       .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-      .fields label { display: flex; flex-direction: column; gap: 3px; font-size: 10px; color: var(--muted); }
+      .fields label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
       .fields input { font-family: inherit; font-size: 11px; background: #1f232c; color: var(--text);
-        border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; width: 100%; }
-      table.stats { width: 100%; border-collapse: collapse; font-size: 10px; color: var(--muted);
+        border: 1px solid var(--line); border-radius: 2px; padding: 4px 6px; width: 100%; }
+      table.stats { width: 100%; border-collapse: collapse; font-size: 11px; color: var(--muted);
         font-variant-numeric: tabular-nums; }
-      table.stats th { text-align: left; font-weight: 600; color: var(--text); font-size: 10px; padding: 2px 0; }
+      table.stats th { text-align: left; font-weight: 600; color: var(--text); font-size: 11px; padding: 2px 0; }
       table.stats td { padding: 1px 0; }
       #stage { position: relative; flex: 1; overflow: hidden; }
       canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
@@ -49,8 +49,10 @@
   <body>
     <div id="app">
       <aside id="side">
-        <h1>布局编辑器</h1>
-        <div class="hint">以角色原始位置中心为原点（X 红 / Y 绿），拖动当前选中的对象。滚轮缩放视图。</div>
+        <h1 style="border-left:4px solid var(--accent);padding-left:10px">ARKNIGHTS　/　布局编辑器</h1>
+        <select id="operator" aria-label="干员"></select>
+        <div class="row"><button id="mirror">向左预览</button><button id="panel">显示完整卡片</button></div>
+        <div class="hint">黄色虚线为共用对齐基线，十字跟随髋骨或躯干。青框显示头部。滚轮缩放，拖动或输入数值覆盖自动布局。</div>
         <div>
           <div class="label">状态</div>
           <div class="grid" id="states"></div>
@@ -111,7 +113,7 @@
           <button id="save">导出 layout.json</button>
         </div>
         <div class="row">
-          <button id="reset-state">重置当前状态</button>
+          <button id="reset-group">当前项自动定位</button><button id="reset-state">重置当前状态</button>
         </div>
         <div class="hint" id="msg"></div>
       </aside>

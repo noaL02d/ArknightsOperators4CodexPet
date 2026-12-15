@@ -85,7 +85,8 @@ bool writePngRGBA(const std::wstring& path, const unsigned char* rgba, int width
   auto write = [](void* context, void* data, int size) {
     fwrite(data, 1, static_cast<size_t>(size), static_cast<FILE*>(context));
   };
-  int ok = stbi_write_png_to_func(write, file, width, height, 4, rgba, width * 4);
-  fclose(file);
-  return ok != 0;
+  const int encoded = stbi_write_png_to_func(write, file, width, height, 4, rgba, width * 4);
+  const bool written = !ferror(file);
+  const int closed = fclose(file);
+  return encoded != 0 && written && closed == 0;
 }

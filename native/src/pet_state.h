@@ -1,13 +1,16 @@
 #pragma once
 
 #include <cstdlib>
+#include <array>
+#include <map>
+#include <utility>
 #include <string>
 #include <vector>
 
 enum class Form { Base, Battle };
 enum class BaseState { Stand, Sit, Lie };
 enum class BattleState { Default, Skill1, Skill2, Skill3 };
-enum class DragMode { None, Move, Skill3Move };
+enum class DragMode { None, Move };
 
 struct Step {
   Form model = Form::Base;
@@ -21,13 +24,23 @@ struct PetPlan {
   bool busy = false;
 };
 
-inline Step makeStep(Form model, const char* anim, bool loop = false) {
-  Step step;
-  step.model = model;
-  step.anim = anim;
-  step.loop = loop;
-  return step;
-}
+// Keys are semantic names, never Spine clip names.
+struct Behavior {
+  std::vector<std::string> enterForm, exitForm, enter, exit, click, lift, land;
+  std::string move;
+  bool draggable = true;
+};
+
+struct Capabilities {
+  std::array<std::string, 7> idle{};
+  std::array<Behavior, 7> actions{};
+  bool has(int index) const { return index >= 0 && index < 7 && !idle[index].empty(); }
+  int first(Form f) const {
+    for (int i = f == Form::Base ? 0 : 3; i < (f == Form::Base ? 3 : 7); ++i)
+      if (has(i)) return i;
+    return -1;
+  }
+};
 
 class PetStateMachine {
  public:
@@ -36,160 +49,81 @@ class PetStateMachine {
   BattleState battleState = BattleState::Default;
   bool busy = false;
   DragMode dragMode = DragMode::None;
+  Capabilities caps;
 
-  void reset(Form newForm, BaseState newBase, BattleState newBattle) {
-    form = newForm;
-    baseState = newBase;
-    battleState = newBattle;
-    busy = false;
-    dragMode = DragMode::None;
+  int index(Form f) const { return f == Form::Base ? int(baseState) : 3 + int(battleState); }
+
+  void reset(Form f, BaseState base, BattleState battle) {
+    form = f;
+    baseState = base;
+    battleState = battle;
+    if (!caps.has(index(Form::Base)) && caps.first(Form::Base) >= 0)
+      baseState = BaseState(caps.first(Form::Base));
+    if (!caps.has(index(Form::Battle)) && caps.first(Form::Battle) >= 0)
+      battleState = BattleState(caps.first(Form::Battle) - 3);
+    if (!caps.has(index(form))) form = form == Form::Base ? Form::Battle : Form::Base;
+    markIdle();
   }
-
-  Step baseIdle() const {
-    return makeStep(Form::Base,
-                    baseState == BaseState::Sit ? "sitIdle"
-                                                : (baseState == BaseState::Lie ? "lieIdle" : "standIdle"),
-                    true);
-  }
-
-  Step battleIdle() const {
-    return makeStep(Form::Battle,
-                    battleState == BattleState::Skill1
-                        ? "skill1Idle"
-                        : (battleState == BattleState::Skill2
-                               ? "skill2Idle"
-                               : (battleState == BattleState::Skill3 ? "skill3Idle" : "idle")),
-                    true);
-  }
-
-  Step idle() const { return form == Form::Base ? baseIdle() : battleIdle(); }
-
-  PetPlan idlePlan() { return finish({}, idle(), false, DragMode::None); }
-
   void markIdle() {
     busy = false;
     dragMode = DragMode::None;
   }
-
-  PetPlan setForm(Form target) {
-    if (target == form) return idlePlan();
-    form = target;
-    if (target == Form::Battle) {
-      Step idleStep = battleIdle();
-      std::vector<Step> steps;
-      switch (battleState) {
-        case BattleState::Skill1:
-          steps.push_back(makeStep(Form::Battle, "start2"));
-          break;
-        case BattleState::Skill2:
-          steps.push_back(makeStep(Form::Battle, "start2Begin"));
-          break;
-        case BattleState::Skill3:
-          steps.push_back(makeStep(Form::Battle, "start"));
-          steps.push_back(makeStep(Form::Battle, "restart3"));
-          break;
-        default:
-          steps.push_back(makeStep(Form::Battle, "start"));
-          break;
-      }
-      return finish(steps, idleStep, true, DragMode::None);
-    }
-    const char* die = battleState == BattleState::Skill1
-                          ? "skill1Die"
-                          : (battleState == BattleState::Skill2
-                                 ? "skill2Die"
-                                 : (battleState == BattleState::Skill3 ? "skill3Die" : "die"));
-    return finish({makeStep(Form::Battle, die)}, baseIdle(), true, DragMode::None);
-  }
-
+  PetPlan idlePlan() { return finish({}); }
+  PetPlan setForm(Form f) { return select(index(f)); }
   PetPlan toggleForm() { return setForm(form == Form::Base ? Form::Battle : Form::Base); }
-
+  PetPlan setBaseState(BaseState s) { return select(int(s)); }
+  PetPlan setBattleState(BattleState s) { return select(3 + int(s)); }
   PetPlan cycleState() {
-    if (form == Form::Base) {
-      BaseState next = baseState == BaseState::Stand
-                           ? BaseState::Sit
-                           : (baseState == BaseState::Sit ? BaseState::Lie : BaseState::Stand);
-      return setBaseState(next);
+    const int first = form == Form::Base ? 0 : 3, count = first ? 4 : 3;
+    for (int n = 1; n < count; ++n) {
+      int candidate = first + (index(form) - first + n) % count;
+      if (caps.has(candidate)) return select(candidate);
     }
-    BattleState next = battleState == BattleState::Default
-                           ? BattleState::Skill1
-                           : (battleState == BattleState::Skill1
-                                  ? BattleState::Skill2
-                                  : (battleState == BattleState::Skill2 ? BattleState::Skill3
-                                                                        : BattleState::Default));
-    return setBattleState(next);
+    return idlePlan();
   }
-
-  PetPlan setBaseState(BaseState next) {
-    baseState = next;
-    if (form == Form::Battle) form = Form::Base;
-    return finish({}, baseIdle(), false, DragMode::None);
-  }
-
-  PetPlan setBattleState(BattleState next) {
-    if (form == Form::Base) {
-      battleState = next;
-      return setForm(Form::Battle);
-    }
-    if (next == battleState) return idlePlan();
-    BattleState leaving = battleState;
-    battleState = next;
+  PetPlan select(int i) {
+    if (!caps.has(i) || i == index(form)) return idlePlan();
+    const Form next = i < 3 ? Form::Base : Form::Battle;
+    const bool sameForm = form == next;
+    const auto& from = caps.actions[index(form)];
+    const auto& to = caps.actions[i];
     std::vector<Step> steps;
-    if (leaving == BattleState::Skill1) steps.push_back(makeStep(Form::Battle, "skill1End"));
-    if (leaving == BattleState::Skill2) steps.push_back(makeStep(Form::Battle, "skill2End"));
-    if (leaving == BattleState::Skill3) steps.push_back(makeStep(Form::Battle, "skill3End"));
-    if (next == BattleState::Skill1) steps.push_back(makeStep(Form::Battle, "start2"));
-    if (next == BattleState::Skill2) steps.push_back(makeStep(Form::Battle, "start2Begin"));
-    if (next == BattleState::Skill3) steps.push_back(makeStep(Form::Battle, "start3Begin"));
-    if (steps.empty()) return finish({}, battleIdle(), false, DragMode::None);
-    return finish(steps, battleIdle(), true, DragMode::None);
+    append(steps, next == form ? from.exit : from.exitForm);
+    form = next;
+    if (i < 3)
+      baseState = BaseState(i);
+    else
+      battleState = BattleState(i - 3);
+    append(steps, sameForm ? to.enter : to.enterForm);
+    return finish(std::move(steps));
   }
-
   PetPlan click() {
-    if (busy) return idlePlan();
-    if (form == Form::Base) {
-      return finish({makeStep(Form::Base, "interact")}, baseIdle(), true, DragMode::None);
-    }
-    const char* anim = "attack";
-    if (battleState == BattleState::Skill1) anim = "skill1Loop";
-    if (battleState == BattleState::Skill2) anim = "skill2Loop";
-    if (battleState == BattleState::Skill3) anim = (std::rand() % 2 == 0) ? "skill3Loop" : "skill3Combat";
-    return finish({makeStep(Form::Battle, anim)}, battleIdle(), true, DragMode::None);
+    const auto& choices = caps.actions[index(form)].click;
+    if (busy || choices.empty()) return idlePlan();
+    return finish({Step{form, choices[std::rand() % choices.size()], false}});
   }
-
   PetPlan dragStart() {
-    if (form == Form::Base) {
-      return finish({}, makeStep(Form::Base, "move", true), false, DragMode::Move);
-    }
-    if (battleState == BattleState::Skill1 || battleState == BattleState::Default) {
-      return finish({}, battleIdle(), false, DragMode::None);
-    }
-    if (battleState == BattleState::Skill2) {
-      return finish({makeStep(Form::Battle, "skill2TakeoffBegin")},
-                    makeStep(Form::Battle, "skill2TakeoffLoop", true), false, DragMode::Move);
-    }
-    return finish({}, makeStep(Form::Battle, "skill3Move", true), false, DragMode::Skill3Move);
+    const auto& a = caps.actions[index(form)];
+    if (!a.draggable) return idlePlan();
+    std::vector<Step> steps;
+    if (!a.move.empty()) append(steps, a.lift);
+    return finish(std::move(steps), true, a.move);
   }
-
   PetPlan dragEnd() {
-    if (form == Form::Base) return finish({}, baseIdle(), false, DragMode::None);
-    if (battleState == BattleState::Skill2) {
-      return finish({makeStep(Form::Battle, "skill2TakeoffEnd"),
-                     makeStep(Form::Battle, "skill2Begin")},
-                    battleIdle(), true, DragMode::None);
-    }
-    return finish({}, battleIdle(), false, DragMode::None);
+    std::vector<Step> steps;
+    const auto& a = caps.actions[index(form)];
+    if (a.draggable && !a.move.empty()) append(steps, a.land);
+    return finish(std::move(steps));
   }
 
  private:
-  PetPlan finish(std::vector<Step> steps, Step idleStep, bool isBusy, DragMode mode) {
-    steps.push_back(idleStep);
-    busy = isBusy;
-    dragMode = mode;
-    PetPlan plan;
-    plan.steps = std::move(steps);
-    plan.dragMode = mode;
-    plan.busy = isBusy;
-    return plan;
+  void append(std::vector<Step>& steps, const std::vector<std::string>& keys) const {
+    for (const auto& key : keys) steps.push_back({form, key, false});
+  }
+  PetPlan finish(std::vector<Step> steps, bool drag = false, const std::string& move = {}) {
+    busy = !drag && !steps.empty();
+    dragMode = drag ? DragMode::Move : DragMode::None;
+    steps.push_back({form, move.empty() ? caps.idle[index(form)] : move, true});
+    return {std::move(steps), dragMode, busy};
   }
 };

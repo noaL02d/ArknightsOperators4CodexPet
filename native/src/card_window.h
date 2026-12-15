@@ -10,6 +10,7 @@
 
 class CardWindow {
  public:
+  static constexpr UINT kDismiss = WM_APP + 31;
   static constexpr UINT kRowClick = WM_APP + 21;
   static constexpr UINT kSubmitQuestion = WM_APP + 22;
   static constexpr UINT kOpenThread = WM_APP + 23;
@@ -22,11 +23,15 @@ class CardWindow {
   void setMessages(std::vector<SessionMessage> messages, float dpiScale);
   void setPending(std::vector<PendingRequest> pending, float dpiScale, bool openView);
   void setPlan(const PendingPlan& plan, float dpiScale);
+  void setDpiScale(float dpiScale);
   void showPending(size_t index);
   void show(int x, int y);
   void moveTo(int x, int y);
   void hide();
 
+  bool interacting() const;
+  bool showingList() const { return mode_ == Mode::List; }
+  bool savePreview(const std::wstring& path);
   bool visible() const { return visible_; }
   HWND hwnd() const { return hwnd_; }
   int width() const { return width_; }
@@ -46,6 +51,7 @@ class CardWindow {
  private:
   enum class Mode { List, Question };
   enum class Action {
+    Close,
     Row,
     SwitchPending,
     HeaderOpen,
@@ -84,6 +90,7 @@ class CardWindow {
   void paintQuestion();
   void present();
   bool ensureBitmap(int width, int height);
+  void resizeAndPaint();
   int dp(float value) const;
 
   void addHit(const RECT& rect, Action action, int index = -1);
@@ -95,6 +102,10 @@ class CardWindow {
   bool allAnswered() const;
   void resetScroll();
 
+  HFONT cachedFont(int height, int weight);
+  std::map<std::pair<int, int>, HFONT> fonts_;
+  std::vector<unsigned char> background_;
+  int hover_ = -1;
   HWND hwnd_ = nullptr;
   HWND owner_ = nullptr;
   HDC dc_ = nullptr;
@@ -115,7 +126,7 @@ class CardWindow {
   bool planMode_ = false;
   size_t pendingIndex_ = 0;
   size_t questionIndex_ = 0;
-  std::map<std::string, std::vector<QuestionAnswer>> answers_;
+  std::map<std::pair<std::string, std::string>, std::vector<QuestionAnswer>> answers_;
   std::vector<unsigned char> mask_;
   std::vector<HitRegion> hits_;
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <functional>
 #include <string>
 #include <vector>
@@ -10,55 +11,13 @@
 #include "pet_state.h"
 #include "renderer.h"
 
-namespace mini { struct Json; }
-
-struct LayoutTransition {
-  float mix = 0.12f;
-  float x = 0.0f;
-  float y = 0.0f;
-};
-
-struct OperatorManifest {
-  std::string id;
-  std::string name;
-  std::wstring directory;
-  std::wstring skelPath[2];
-  std::wstring atlasPath[2];
-  std::map<std::string, std::string> animations[2];
-  std::map<std::string, LayoutTransition> transitions;
-  std::string rootBone = "F_All";
-  float rootClamp = 80.0f;
-  float referenceHeight = 520.0f;
-  float referenceWidth = 600.0f;
-  std::wstring avatarPath;
-  bool valid = false;
-};
-
-struct LayoutState {
-  bool hasDot = false;
-  bool hasCard = false;
-  float dotX = 0.0f;
-  float dotY = 0.0f;
-  float cardX = 0.0f;
-  float cardY = 0.0f;
-  float bodyX = 0.0f;
-  float bodyY = 0.0f;
-};
-
-struct PetLayout {
-  std::map<std::string, LayoutState> states;
-  std::map<std::string, LayoutTransition> transitions;
-};
-
-bool loadOperatorManifest(const std::wstring& assetRoot, const std::string& id,
-                          OperatorManifest& out);
-LayoutTransition parseLayoutTransition(const mini::Json& json, LayoutTransition defaults = {});
+#include "operator.h"
 
 class SpinePlayer {
  public:
   ~SpinePlayer();
 
-  bool load(Renderer& renderer, const OperatorManifest& manifest, Form initialForm);
+  bool load(Renderer& renderer, OperatorManifest& manifest, Form initialForm);
   void shutdown();
 
   void setViewport(int widthPixels, int heightPixels, float dpiScale);
@@ -71,9 +30,9 @@ class SpinePlayer {
   void screenToWorld(float screenX, float screenY, float& worldX, float& worldY) const;
   void worldToScreen(float worldX, float worldY, float& screenX, float& screenY) const;
   bool dotScreenPosition(float& screenX, float& screenY) const;
-  bool headScreenAnchor(float& centerX, float& topY) const;
   bool cardAnchor(float& centerX, float& lineY) const;
 
+  void printPlacement() const;
   Form form() const { return form_; }
   void setOnIdle(std::function<void()> callback) { onIdle_ = std::move(callback); }
   void dumpAnimation(const std::string& petKey);
@@ -89,12 +48,12 @@ class SpinePlayer {
 
   struct Model {
     spine::SkeletonData* data = nullptr;
+    std::unique_ptr<spine::TextureLoader> loader;
     spine::Atlas* atlas = nullptr;
     Texture2D* texture = nullptr;
-    std::map<std::string, Anchor> anchors;
-    std::map<std::string, Anchor> boxesTopRight;
-    std::map<std::string, Anchor> headCenters;
-    std::map<std::string, Anchor> idleLines;
+    std::map<std::string, Anchor> offsets;
+    std::vector<int> body;
+    std::vector<unsigned char> markers;
   };
 
   struct Listener : spine::AnimationStateListenerObject {
@@ -103,14 +62,13 @@ class SpinePlayer {
                   spine::Event* event) override;
   };
 
-  bool loadModel(Renderer& renderer, const OperatorManifest& manifest, int formIndex,
-                 Model& out);
+  bool loadModel(Renderer& renderer, OperatorManifest& manifest, int formIndex, Model& out);
   void setModel(Form form);
   void playStep(int index);
   void advance();
   void onComplete(spine::AnimationState* state, spine::TrackEntry* entry);
-  Anchor anchorFor(const Step& step) const;
-  void updateCamera();
+  void updatePlacement(bool snap);
+  void updateMarkers(float left, float right, float top, float earTop);
 
   const OperatorManifest* manifest_ = nullptr;
   Model models_[2];
@@ -129,11 +87,14 @@ class SpinePlayer {
   Anchor transitionStart_;
   Anchor transitionOffset_;
   float transitionElapsed_ = 0.0f;
-  Anchor anchorBase_;
-  Anchor cameraAnchor_;
-  Anchor targetAnchor_;
-  float anchorOffsetX_ = 0.0f;
-  float anchorOffsetY_ = 0.0f;
+  Anchor dot_, card_, startOffset_, bodyOffset_, desiredOffset_;
+  float markerDelta_ = 0;
+  float dpi_ = 1;
+  bool positioned_ = false;
+  bool placementDirty_ = true;
+  spine::Bone* root_ = nullptr;
+  LayoutState override_;
+  spine::Bone* hip_ = nullptr;
   int facing_ = 1;
   bool ready_ = false;
 
@@ -152,6 +113,20 @@ class SpinePlayer {
   bool reverseOrder_ = false;
   std::vector<float> clipPolygon_;
   spine::SlotData* clipEndSlot_ = nullptr;
-  std::vector<float> hitTriangles_;
+  struct ClipVertex {
+    float x, y, u, v;
+  };
+  std::vector<float> worldVertices_;
+  std::vector<Vertex> vertices_;
+  std::vector<unsigned short> clippedIndices_;
+  std::vector<ClipVertex> polygonIn_;
+  std::vector<ClipVertex> polygonOut_;
+  struct HitRange {
+    size_t vertex, index, count;
+    float left, top, right, bottom;
+  };
+  std::vector<Anchor> hitVertices_;
+  std::vector<unsigned short> hitIndices_;
+  std::vector<HitRange> hitRanges_;
   PetLayout layout_;
 };

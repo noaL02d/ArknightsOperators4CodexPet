@@ -35,6 +35,8 @@ if (-not (Test-Path $stamp) -or (Get-Content -LiteralPath $stamp -Raw).Trim() -n
 
 $sources = @(
   (Join-Path $root 'src/main.cpp'),
+  (Join-Path $root 'src/operator.cpp'),
+  (Join-Path $root 'src/config.cpp'),
   (Join-Path $root 'src/renderer.cpp'),
   (Join-Path $root 'src/spine_player.cpp'),
   (Join-Path $root 'src/image.cpp'),
@@ -74,16 +76,32 @@ if ($Console) {
   $common += @('-municode', '-mwindows')
 }
 
+$sources = $sources | Sort-Object @{Expression = { if ($_ -like '*vendor*') { 0 } else { 1 } }}, @{Expression = { $_ }}
 $objects = @()
-$newestHeader = Get-ChildItem (Join-Path $root 'src') -Filter *.h |
-  Sort-Object LastWriteTime -Descending | Select-Object -First 1
-$headerTime = if ($newestHeader) { $newestHeader.LastWriteTime } else { [datetime]::MinValue }
+function Get-NewestWriteTime($Files) {
+  ($Files | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
+}
+$scriptFile = Get-Item -LiteralPath $PSCommandPath
+$spineHeaders = Get-ChildItem (Join-Path $root 'vendor/spine-cpp/include') -Recurse -File -Filter *.h
+$sqliteHeader = Get-Item -LiteralPath (Join-Path $root 'vendor/sqlite/sqlite3.h')
+$stbHeaders = Get-ChildItem (Join-Path $root 'vendor') -File -Filter 'stb_*.h'
+$appHeaders = Get-ChildItem (Join-Path $root 'src') -File -Filter *.h
+$spineTime = Get-NewestWriteTime (@($scriptFile) + $spineHeaders)
+$sqliteTime = Get-NewestWriteTime @($scriptFile, $sqliteHeader)
+$appTime = Get-NewestWriteTime (@($scriptFile, $sqliteHeader) + $appHeaders + $spineHeaders + $stbHeaders)
 foreach ($source in $sources) {
   $name = [System.IO.Path]::GetFileNameWithoutExtension($source)
   $object = Join-Path $build ($name + '.o')
+  $dependencyTime = if ($source.EndsWith('.c')) {
+    $sqliteTime
+  } elseif ($source.StartsWith((Join-Path $root 'src') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    $appTime
+  } else {
+    $spineTime
+  }
   if ((Test-Path $object) -and
-      ((Get-Item $object).LastWriteTime -gt (Get-Item $source).LastWriteTime) -and
-      ((Get-Item $object).LastWriteTime -gt $headerTime)) {
+      ((Get-Item $object).LastWriteTimeUtc -gt (Get-Item $source).LastWriteTimeUtc) -and
+      ((Get-Item $object).LastWriteTimeUtc -gt $dependencyTime)) {
     $objects += $object
     continue
   }
@@ -100,8 +118,9 @@ foreach ($source in $sources) {
 
 Write-Host 'linking'
 $resource = Join-Path $build 'pet.res'
+$resourceTime = Get-NewestWriteTime (Get-Item -LiteralPath (Join-Path $root 'pet.rc'), (Join-Path $root 'pet.manifest'))
 if (-not (Test-Path $resource) -or
-    (Get-Item $resource).LastWriteTime -lt (Get-Item (Join-Path $root 'pet.manifest')).LastWriteTime) {
+    (Get-Item $resource).LastWriteTimeUtc -le $resourceTime) {
   & windres (Join-Path $root 'pet.rc') -O coff -o $resource
   if ($LASTEXITCODE -ne 0) { throw 'windres failed' }
 }

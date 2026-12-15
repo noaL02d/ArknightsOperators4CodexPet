@@ -4,10 +4,12 @@ const path = require('node:path');
 
 const root = path.resolve(__dirname, '../..');
 
-function layoutPaths() {
+function layoutPaths(id) {
+  if (!/^[\w#-]{1,120}$/.test(id)) throw new Error('Invalid operator id');
   const appData = process.env.APPDATA || app.getPath('appData');
   return [
     path.join(app.isPackaged ? path.dirname(process.execPath) : root, 'layout.json'),
+    path.join(appData, 'ArknightsOperators4CodexPet', 'operators', id, 'layout.json'),
     path.join(appData, 'ArknightsOperators4CodexPet', 'layout.json'),
   ];
 }
@@ -25,6 +27,7 @@ function writeLayout(target, text) {
 
 app.whenReady().then(async () => {
   const win = new BrowserWindow({
+    show: !process.argv.includes('--smoke-test'),
     width: 1280,
     height: 820,
     minWidth: 960,
@@ -35,14 +38,15 @@ app.whenReady().then(async () => {
   });
   win.removeMenu();
 
-  ipcMain.handle('load-layout', () => {
-    const [exportPath, userPath] = layoutPaths();
-    const candidates = [userPath];
+  ipcMain.handle('load-layout', (_event,id) => {
+    const [exportPath,userPath,legacy] = layoutPaths(id);
+    const candidates = [userPath,legacy];
     if (!app.isPackaged) candidates.push(path.join(root, 'native', 'build', 'layout.json'));
     candidates.push(exportPath);
     for (const target of candidates) {
       try {
-        return JSON.parse(fs.readFileSync(target, 'utf8'));
+        const saved=JSON.parse(fs.readFileSync(target, 'utf8'));
+        if ((saved.operatorId || 'char_1015_aglna2')===id) return saved;
       } catch (error) {
         if (error.code !== 'ENOENT') throw error;
       }
@@ -51,13 +55,22 @@ app.whenReady().then(async () => {
   });
 
   ipcMain.handle('save-layout', (_event, text, exportCopy) => {
-    const [exportPath, userPath] = layoutPaths();
+    const [exportPath, userPath] = layoutPaths(JSON.parse(text).operatorId);
     writeLayout(userPath, text);
     if (exportCopy) writeLayout(exportPath, text);
     return exportCopy ? exportPath : userPath;
   });
 
-  await win.loadFile(path.join(__dirname, 'index.html'));
+  if (process.argv.includes('--smoke-test')) {
+    ipcMain.once('preview-ready',(_event,error)=>{
+      if (error) console.error(error);
+      app.exit(error ? 1 : 0);
+    });
+    setTimeout(()=>app.exit(2),15000);
+  }
+  await win.loadFile(path.join(__dirname, 'index.html'), {
+    query: process.argv.includes('--smoke-test') ? {smoke:'1'} : {},
+  });
 });
 
 app.on('window-all-closed', () => app.quit());

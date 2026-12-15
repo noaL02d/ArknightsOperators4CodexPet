@@ -85,19 +85,38 @@ function Add-EditorRuntime($Zip, $ElectronPath) {
   }
 }
 
-$operator = 'assets/operators/char_1015_aglna2'
-$operatorSource = Join-Path $root "public/$operator"
-$manifest = Get-Content -LiteralPath (Join-Path $operatorSource 'pet.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $license = 'public/vendor/SPINE-RUNTIMES-LICENSE.txt'
 $runtimeFilesByPath = [ordered]@{}
-$runtimeFiles = @('pet.json', $manifest.avatar)
-foreach ($model in @($manifest.models.base, $manifest.models.battle)) {
-  $runtimeFiles += @($model.skel, $model.atlas, $model.texture)
+$operatorRoot = Join-Path $root 'public/assets/operators'
+foreach ($folder in Get-ChildItem -LiteralPath $operatorRoot -Directory) {
+  $manifestPath = Join-Path $folder.FullName 'pet.json'
+  if (-not (Test-Path -LiteralPath $manifestPath)) { continue }
+  $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  if ($manifest.id -ne $folder.Name) { throw "Wrong operator ID in $manifestPath" }
+  $runtimeFiles = @('pet.json')
+  if ($manifest.avatar) { $runtimeFiles += $manifest.avatar }
+  foreach ($model in @($manifest.models.base,$manifest.models.battle)) {
+    if (-not $model) { continue }
+    $runtimeFiles += @($model.skel,$model.atlas)
+    if ($model.atlas -match '(^[/\\]|:|(^|[/\\])\.\.([/\\]|$))') { throw 'Invalid atlas path.' }
+    $atlasPath = Join-Path $folder.FullName $model.atlas
+    $pages = (Get-Content -LiteralPath $atlasPath -Raw -Encoding UTF8).Trim() -split '\r?\n\s*\r?\n'
+    foreach ($page in $pages) {
+      $name = ($page -split '\r?\n')[0].Trim()
+      if ($name -match '(^[/\\]|:|(^|[/\\])\.\.([/\\]|$))') { throw 'Invalid texture path.' }
+      $parent = Split-Path $model.atlas -Parent
+      if ($parent) { $name = Join-Path $parent $name }
+      $runtimeFiles += $name
+    }
+  }
+  foreach ($file in $runtimeFiles) {
+    if (-not $file -or $file -match '(^[/\\]|:|(^|[/\\])\.\.([/\\]|$))') { throw "Invalid asset in $manifestPath" }
+    $path = Join-Path $folder.FullName $file
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing asset $path" }
+    $runtimeFilesByPath["assets/operators/$($folder.Name)/$file"] = $path
+  }
 }
-foreach ($file in $runtimeFiles) {
-  if (-not $file) { throw 'Missing runtime asset path in pet.json.' }
-  $runtimeFilesByPath["$operator/$file"] = Join-Path $operatorSource $file
-}
+if (!$runtimeFilesByPath.Count) { throw 'No operator manifests found.' }
 
 New-Item -ItemType Directory -Force -Path $release | Out-Null
 Write-ReleaseZip "ArknightsPet$suffix" {
@@ -126,7 +145,7 @@ if ($WithEditor) {
       $writer.Dispose()
     }
     $editorFiles = @(
-      'tools/layout-editor/main.js', 'tools/layout-editor/editor.js', 'tools/layout-editor/index.html',
+      'tools/operators.cjs', 'tools/layout-editor/main.js', 'tools/layout-editor/editor.js', 'tools/layout-editor/index.html',
       'public/vendor/spine-arknights.js'
     )
     foreach ($file in $editorFiles) {
