@@ -1,27 +1,36 @@
-const fs = require('fs');
-const path = require('path');
-const { pathToFileURL } = require('node:url');
-const { ipcRenderer } = require('electron');
-
-const root = path.resolve(__dirname, '../..');
-const {catalog,resolveAnimations} = require('../operators.cjs');
-const operators=catalog(root);
-const selector=document.getElementById('operator');
-const selected=operators.find(op=>op.id===new URLSearchParams(location.search).get('id')) || operators[0];
-if (!selected) throw new Error('无可用干员，请检查资源目录。');
-const {manifest,dir:operatorDir}=selected;
-for (const op of operators) selector.add(new Option(op.manifest.name || op.id,op.id));
-selector.value=selected.id;
-selector.onchange=()=>{ location.search='?id='+encodeURIComponent(selector.value); };
+const query = new URLSearchParams(location.search);
+const smokeTest = query.get('smoke') === '1';
+let manifest, operatorDir, hipBone, anchorY, bodyMatch, headMatch, earMatch;
 let facing=1, fullPanel=false, camX=0, camY=300, bodyPoint=null;
-const hipBone = manifest.anchors?.hip ?? 'F_Hip';
-const anchorY = (manifest.referenceHeight || 520) * .36;
 const placement = { base: new Map(), battle: new Map() };
-const matcher=(key,fallback)=>manifest.anchors?.[key]?.length
-  ? {test:name=>manifest.anchors[key].includes(name)} : fallback;
-const bodyMatch=matcher('body',/Body(?!_Bag)/);
-const headMatch=matcher('head',/Head/);
-const earMatch=matcher('ear',/Ear/);
+
+async function selectOperator() {
+  const operators = await editorHost.catalog();
+  const selector = document.getElementById('operator');
+  const selected = operators.find(op => op.id === query.get('id')) || operators[0];
+  if (!selected) throw new Error('无可用干员，请检查资源目录。');
+  if (!/^[\w#-]{1,120}$/.test(selected.id)) throw new Error('干员 ID 无效。');
+  for (const op of operators) selector.add(new Option(op.manifest.name || op.id, op.id));
+  selector.value = selected.id;
+  selector.onchange = () => { location.search = '?id=' + encodeURIComponent(selector.value); };
+  manifest = { ...selected.manifest, id: selected.id };
+  operatorDir = new URL('../../public/assets/operators/' + encodeURIComponent(selected.id) + '/', location.href);
+  hipBone = manifest.anchors?.hip ?? 'F_Hip';
+  anchorY = (manifest.referenceHeight || 520) * .36;
+  const matcher = (key, fallback) => manifest.anchors?.[key]?.length
+    ? { test: name => manifest.anchors[key].includes(name) } : fallback;
+  bodyMatch = matcher('body', /Body(?!_Bag)/);
+  headMatch = matcher('head', /Head/);
+  earMatch = matcher('ear', /Ear/);
+}
+
+function modelUrl(dir, relative) {
+  const parts = relative.split(/[/\\]/);
+  if (parts.some(part => !part || part === '..' || part.includes(':')))
+    throw new Error('无效的模型路径 ' + relative);
+  return new URL(parts.map(encodeURIComponent).join('/'), dir);
+}
+
 let STATES = [
   { key: 'standIdle', label: '基建·站', form: 'base' },
   { key: 'sitIdle', label: '基建·坐', form: 'base' },
@@ -108,27 +117,27 @@ function loadImage(src) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
-    img.onerror = reject;
+    img.onerror = () => reject(new Error('纹理读取失败 ' + src));
     img.src = src;
   });
 }
 
 async function loadModel(form) {
   const files = manifest.models[form];
-  const atlasPath = path.join(operatorDir, files.atlas);
-  const atlasText = fs.readFileSync(atlasPath, 'utf8');
-  const dir = path.dirname(atlasPath);
+  const atlasPath = modelUrl(operatorDir, files.atlas);
+  const atlasText = new TextDecoder().decode(await editorHost.read(atlasPath));
+  const dir = new URL('.', atlasPath);
   const pages = pageNames(atlasText);
   const images = [];
   for (const page of pages) {
-    images.push(await loadImage(pathToFileURL(path.join(dir, page)).href));
+    images.push(await loadImage(modelUrl(dir, page).href));
   }
   let index = 0;
   const atlas = new spine.TextureAtlas(atlasText, () => {
     const img = images[index++] || images[0];
     return new spine.webgl.GLTexture(renderer.context, img, false);
   });
-  const binary = new Uint8Array(fs.readFileSync(path.join(operatorDir, files.skel)));
+  const binary = new Uint8Array(await editorHost.read(modelUrl(operatorDir, files.skel)));
   const data = new spine.SkeletonBinary(new spine.AtlasAttachmentLoader(atlas)).readSkeletonData(
     binary,
   );
@@ -654,37 +663,48 @@ function frame(now) {
 
   updateReadout();
   drawOverlay(head,ears);
-  if (!frame.ready) {
-    frame.ready=true;
-    if (new URLSearchParams(location.search).has('smoke')) {
-      function markerPositions() {
-        positionScene();
-        const { dot, card } = layout[current.key];
-        const coords = [dot.x, dot.y, card.x, card.y];
-        if (!coords.every(Number.isFinite)) throw new Error('Invalid markers: ' + current.key);
-        return coords.join(',');
-      }
-      for (const state of STATES) {
-        setState(state);
-        const markers = markerPositions();
-        const x = skeleton.x, y = skeleton.y;
-        seek(animDuration * .6);
-        if (markerPositions() !== markers) throw new Error('Unstable markers: ' + state.key);
-        if (!Number.isFinite(x+y) || skeleton.x !== x || skeleton.y !== y)
-          throw new Error('Unstable placement: ' + animName);
-        if (!Number.isFinite(animDuration)) throw new Error('Invalid animation duration');
-      }
-      const markers = markerPositions();
-      beginTransitionPreview();
-      for (let i = 0; i < 24; i++) {
-        updateTransitionPreview(.03);
-        if (markerPositions() !== markers) throw new Error('Unstable transition markers');
-      }
-      stopTransitionPreview();
-    }
-    ipcRenderer.send('preview-ready',null);
+  if (!smokeTest) requestAnimationFrame(frame);
+}
+
+function testPreview() {
+  function markerPositions() {
+    positionScene();
+    const { dot, card } = layout[current.key];
+    const coords = [dot.x, dot.y, card.x, card.y];
+    if (!coords.every(Number.isFinite)) throw new Error('Invalid markers: ' + current.key);
+    return coords.join(',');
   }
-  requestAnimationFrame(frame);
+  for (const state of STATES) {
+    setState(state);
+    const markers = markerPositions();
+    const x = skeleton.x, y = skeleton.y;
+    seek(animDuration * .6);
+    if (markerPositions() !== markers) throw new Error('Unstable markers: ' + state.key);
+    if (!Number.isFinite(x+y) || skeleton.x !== x || skeleton.y !== y)
+      throw new Error('Unstable placement: ' + animName);
+    if (!Number.isFinite(animDuration)) throw new Error('Invalid animation duration');
+  }
+  const markers = markerPositions();
+  beginTransitionPreview();
+  for (let i = 0; i < 24; i++) {
+    updateTransitionPreview(.03);
+    if (markerPositions() !== markers) throw new Error('Unstable transition markers');
+  }
+  stopTransitionPreview();
+}
+
+// Invoked only by the native smoke test with an isolated profile and export directory.
+async function testSave() {
+  const key = current.key;
+  for (const exportCopy of [false, true]) {
+    const dot = { x: exportCopy ? -12.5 : 24, y: 128.5 };
+    const payload = { version: 2, operatorId: manifest.id, states: { [key]: { dot } }, transitions: {} };
+    const target = await editorHost.save(payload, exportCopy);
+    const saved = await editorHost.load(manifest.id);
+    const actual = saved?.states?.[key]?.dot;
+    if (!target || saved?.version !== 2 || saved.operatorId !== manifest.id ||
+        actual?.x !== dot.x || actual?.y !== dot.y) throw new Error('Layout round trip failed');
+  }
 }
 
 function resize() {
@@ -750,7 +770,7 @@ async function saveLayout(exportCopy = false) {
   const revision = ++saveRevision;
   const payload = { version: 2, operatorId: manifest.id, states: savedStates, transitions };
   try {
-    const target = await ipcRenderer.invoke('save-layout', JSON.stringify(payload, null, 2), exportCopy);
+    const target = await editorHost.save(payload, exportCopy);
     if (revision === saveRevision) {
       msgBox.textContent = exportCopy ? '已导出：' + target : '已自动保存';
     }
@@ -884,11 +904,14 @@ function buildUi() {
 }
 
 async function init() {
+  if (!editorHost) throw new Error('请通过布局编辑器启动预览。');
+  await selectOperator();
+  if (!gl) throw new Error('WebGL 初始化失败，请检查显卡驱动与硬件加速。');
   renderer = new spine.webgl.SceneRenderer(glCanvas, gl, false);
   renderer.skeletonRenderer.premultipliedAlpha = true;
   camera = new spine.webgl.OrthoCamera(glCanvas.width, glCanvas.height);
   resize();
-  const saved=await ipcRenderer.invoke('load-layout',manifest.id);
+  const saved = await editorHost.load(manifest.id);
   for (const form of ['base','battle']) if (manifest.models[form]) {
     models[form]=await loadModel(form);
     resolveAnimations(manifest,form,models[form]);
@@ -912,10 +935,15 @@ async function init() {
   buildUi();
   setState(STATES[0]);
   statusBox.textContent = '调整自动保存，动画衔接在下次触发时生效';
-  requestAnimationFrame(frame);
+  frame(performance.now());
+  if (smokeTest) {
+    testPreview();
+    if (query.get('testSave') === '1') await testSave();
+  }
+  editorHost.ready(null);
 }
 
 init().catch((error) => {
-  ipcRenderer.send('preview-ready',String(error));
   statusBox.textContent = '加载失败：' + (error && error.message ? error.message : error);
+  editorHost?.ready(String(error));
 });

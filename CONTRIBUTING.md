@@ -4,7 +4,7 @@
 
 - Windows 10/11 x64
 - MinGW-w64（g++ ≥ 13，需要 C++17；`windres` 用于嵌入清单）
-- 可选：Node.js 18+（布局编辑器 / 预览工具用 Electron；`scripts/fetch-asset.mjs` 只需要 Node）
+- 可选：Node.js 18+（编辑器的 Electron 开发模式、逐帧预览、资源下载和脚本测试）
 - 用 Node.js 22.13+ 执行 `node scripts/test-receipts.mjs` 可验证 SQLite WAL 通知、快速已读及旧回执隔离。`scripts/test-native.ps1` 在支持 `node:sqlite` 时自动执行此测试。
 
 ## 构建与验证
@@ -80,7 +80,7 @@ gh release create $tag $pet $editor --verify-tag --title $tag --generate-notes
 ```
 
 桌宠 ZIP 包含独立程序、本地插件市场、安装脚本和插件。独立程序和插件各自携带 `pet.json` 声明的干员素材和 Spine 许可证。发布前用 `node scripts/test-hooks.mjs` 验证，并检查解压目录下的 `Install-CodexPlugin.cmd`。更新插件时同步检查 `native/plugin/plugin.json` 的插件版本。
-编辑器 ZIP 附带 Electron 运行时，首次打包需要联网下载，后续构建使用已校验的缓存。
+编辑器首次打包从 NuGet 下载固定版本的 WebView2 SDK，后续构建复用经过 SHA-256 校验的缓存。编辑器使用系统的 WebView2 运行时。只打包编辑器时运行 `powershell -NoProfile -ExecutionPolicy Bypass -File native/package-release.ps1 -EditorOnly -Version $version`。
 Git 保存源码和构建脚本，两个 ZIP 通过同一 GitHub Release 的 Assets 分发。
 
 ## 资源与版权

@@ -1,6 +1,15 @@
 # 布局编辑器
 
-从 GitHub Release 下载编辑器 ZIP，解压后双击 `ArknightsPetLayoutEditor.exe`。开发时可从源码目录启动：
+完整解压编辑器 ZIP，双击 `ArknightsPetLayoutEditor.exe`。轻量版使用系统的 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)，无须安装 Node.js。模型、预览脚本和界面均从本地加载。
+
+在仓库根目录用 MinGW x64 单独构建轻量版，ZIP 会写入 `release/`。首次构建下载 WebView2 SDK。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File native/package-release.ps1 -EditorOnly
+native\build\layout-editor\ArknightsPetLayoutEditor.exe
+```
+
+运行 `ArknightsPetLayoutEditor.exe --smoke-test --test-save` 可在临时目录验证预览、自动保存和导出。用 Electron 直接调试源码时运行下方命令。
 
 ```powershell
 tools\layout-editor\start.cmd
@@ -17,5 +26,5 @@ tools\layout-editor\start.cmd
 - 数值修改和重置会自动保存，拖动在松开鼠标时保存。运行中的宠物会自动读取布局，衔接设置在下次触发对应动画时生效
 - 「导出 layout.json」在编辑器 EXE 同级目录保存一份副本，源码模式下保存到仓库根目录
 
-实现：`main.js` 负责窗口与保存，`index.html` + `editor.js` 负责渲染与交互。
+轻量版由 `win32.cpp` 创建窗口，`layout_io.h` 处理布局读写。Electron 开发模式由 `main.js` 提供相同功能。两种模式通过 `host.js` 共用 `index.html` 和 `editor.js`。
 渲染层是两个叠放的 canvas：WebGL 画模型，2D 画坐标轴、头部框、圆点和消息窗口示意框。

@@ -1,7 +1,11 @@
 param(
-  [Parameter(Mandatory)]
+  [Parameter(Mandatory, ParameterSetName='Pet')]
   [string]$Executable,
+  [Parameter(Mandatory, ParameterSetName='Editor')]
+  [switch]$EditorOnly,
+  [ValidatePattern('^(?:\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?)?$')]
   [string]$Version,
+  [Parameter(ParameterSetName='Pet')]
   [switch]$WithEditor
 )
 
@@ -39,52 +43,6 @@ function Add-ZipFile($Zip, $Path, $Name) {
     $Zip, $Path, $Name.Replace('\', '/'), [IO.Compression.CompressionLevel]::Optimal) | Out-Null
 }
 
-function Get-ElectronZip {
-  $electronVersion = '45.6.1'
-  $sha256 = 'e7677a96d51a3c6f4eb6b3d9fc68600f50720e31b9d9ce2f5afab1bbe091348d'
-  $name = "electron-v$electronVersion-win32-x64.zip"
-  $cache = Join-Path (Split-Path $Executable -Parent) $name
-  if ((Test-Path -LiteralPath $cache) -and (Get-FileHash -LiteralPath $cache).Hash -eq $sha256) {
-    return $cache
-  }
-
-  $temporary = "$cache.$PID.download"
-  try {
-    Write-Host "downloading $name"
-    $url = "https://github.com/electron/electron/releases/download/v$electronVersion/$name"
-    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $temporary
-    if ((Get-FileHash -LiteralPath $temporary).Hash -ne $sha256) {
-      throw "Invalid SHA-256 for $name."
-    }
-    Move-Item -LiteralPath $temporary -Destination $cache -Force
-  } finally {
-    if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
-  }
-  return $cache
-}
-
-function Add-EditorRuntime($Zip, $ElectronPath) {
-  $electron = [IO.Compression.ZipFile]::OpenRead($ElectronPath)
-  try {
-    foreach ($entry in $electron.Entries) {
-      $path = $entry.FullName
-      if (-not $entry.Name -or $path -in @('version', 'resources/default_app.asar')) { continue }
-      if ($path.StartsWith('locales/') -and $entry.Name -notin @('en-US.pak', 'zh-CN.pak')) { continue }
-      if ($path -eq 'electron.exe') { $path = 'ArknightsPetLayoutEditor.exe' }
-
-      $output = $Zip.CreateEntry($path, [IO.Compression.CompressionLevel]::Optimal).Open()
-      try {
-        $inputStream = $entry.Open()
-        try { $inputStream.CopyTo($output) } finally { $inputStream.Dispose() }
-      } finally {
-        $output.Dispose()
-      }
-    }
-  } finally {
-    $electron.Dispose()
-  }
-}
-
 $license = 'public/vendor/SPINE-RUNTIMES-LICENSE.txt'
 $runtimeFilesByPath = [ordered]@{}
 $operatorRoot = Join-Path $root 'public/assets/operators'
@@ -119,50 +77,51 @@ foreach ($folder in Get-ChildItem -LiteralPath $operatorRoot -Directory) {
 if (!$runtimeFilesByPath.Count) { throw 'No operator manifests found.' }
 
 New-Item -ItemType Directory -Force -Path $release | Out-Null
-Write-ReleaseZip "ArknightsPet$suffix" {
-  param($zip)
-  Add-ZipFile $zip $Executable 'ArknightsPet.exe'
-  foreach ($file in @('Install-CodexPlugin.cmd', '.agents/plugins/marketplace.json',
-                       'plugins/arknights-pet/.codex-plugin/plugin.json',
-                       'plugins/arknights-pet/hooks/hooks.json',
-                       'plugins/arknights-pet/Watch-CodexReadState.ps1',
-                       'plugins/arknights-pet/ArknightsPetHook.exe')) {
-    Add-ZipFile $zip (Join-Path (Split-Path $Executable -Parent) $file) $file
-  }
-  Add-ZipFile $zip (Join-Path $root $license) 'SPINE-RUNTIMES-LICENSE.txt'
-  Add-ZipFile $zip $Executable 'plugins/arknights-pet/ArknightsPet.exe'
-  Add-ZipFile $zip (Join-Path $root $license) 'plugins/arknights-pet/SPINE-RUNTIMES-LICENSE.txt'
-  foreach ($file in $runtimeFilesByPath.GetEnumerator()) {
-    Add-ZipFile $zip $file.Value $file.Key
-    Add-ZipFile $zip $file.Value "plugins/arknights-pet/$($file.Key)"
+if (!$EditorOnly) {
+  Write-ReleaseZip "ArknightsPet$suffix" {
+    param($zip)
+    Add-ZipFile $zip $Executable 'ArknightsPet.exe'
+    foreach ($file in @('Install-CodexPlugin.cmd', '.agents/plugins/marketplace.json',
+                         'plugins/arknights-pet/.codex-plugin/plugin.json',
+                         'plugins/arknights-pet/hooks/hooks.json',
+                         'plugins/arknights-pet/Watch-CodexReadState.ps1',
+                         'plugins/arknights-pet/ArknightsPetHook.exe')) {
+      Add-ZipFile $zip (Join-Path (Split-Path $Executable -Parent) $file) $file
+    }
+    Add-ZipFile $zip (Join-Path $root $license) 'SPINE-RUNTIMES-LICENSE.txt'
+    Add-ZipFile $zip $Executable 'plugins/arknights-pet/ArknightsPet.exe'
+    Add-ZipFile $zip (Join-Path $root $license) 'plugins/arknights-pet/SPINE-RUNTIMES-LICENSE.txt'
+    foreach ($file in $runtimeFilesByPath.GetEnumerator()) {
+      Add-ZipFile $zip $file.Value $file.Key
+      Add-ZipFile $zip $file.Value "plugins/arknights-pet/$($file.Key)"
+    }
   }
 }
 
-if ($WithEditor) {
-  $electronPath = Get-ElectronZip
+if ($WithEditor -or $EditorOnly) {
+  $editorBuild = Join-Path $PSScriptRoot 'build/layout-editor'
+  & (Join-Path $root 'tools/layout-editor/build.ps1') -OutputDirectory $editorBuild
+  # Keep the build directory runnable. Package only declared files, never local layouts.
+  $editorResources = [ordered]@{ 'SPINE-RUNTIMES-LICENSE.txt' = (Join-Path $root $license) }
+  foreach ($file in @('tools/layout-editor/index.html', 'tools/layout-editor/editor.js',
+                      'tools/layout-editor/host.js', 'tools/layout-editor/resolve-animations.js',
+                      'public/vendor/spine-arknights.js')) {
+    $editorResources["resources/app/$file"] = Join-Path $root $file
+  }
+  foreach ($file in $runtimeFilesByPath.GetEnumerator()) {
+    $editorResources["resources/app/public/$($file.Key)"] = $file.Value
+  }
+  foreach ($file in $editorResources.GetEnumerator()) {
+    $target = Join-Path $editorBuild $file.Key
+    New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
+    Copy-Item -LiteralPath $file.Value -Destination $target -Force
+  }
   Write-ReleaseZip "ArknightsPetLayoutEditor$suffix" {
     param($zip)
-    Add-EditorRuntime $zip $electronPath
-    Add-ZipFile $zip (Join-Path $root $license) 'SPINE-RUNTIMES-LICENSE.txt'
-
-    $writer = [IO.StreamWriter]::new($zip.CreateEntry('resources/app/package.json').Open())
-    try {
-      $writer.Write((@{
-        name = 'arknights-pet-layout-editor'
-        main = 'tools/layout-editor/main.js'
-      } | ConvertTo-Json -Compress))
-    } finally {
-      $writer.Dispose()
-    }
-    $editorFiles = @(
-      'tools/operators.cjs', 'tools/layout-editor/main.js', 'tools/layout-editor/editor.js', 'tools/layout-editor/index.html',
-      'public/vendor/spine-arknights.js'
-    )
-    foreach ($file in $editorFiles) {
-      Add-ZipFile $zip (Join-Path $root $file) "resources/app/$file"
-    }
-    foreach ($file in $runtimeFilesByPath.GetEnumerator()) {
-      Add-ZipFile $zip $file.Value "resources/app/public/$($file.Key)"
+    $hostFiles = @('ArknightsPetLayoutEditor.exe', 'WebView2Loader.dll',
+                   'WebView2-LICENSE.txt', 'WebView2-NOTICE.txt')
+    foreach ($file in $hostFiles + $editorResources.Keys) {
+      Add-ZipFile $zip (Join-Path $editorBuild $file) $file
     }
   }
 }

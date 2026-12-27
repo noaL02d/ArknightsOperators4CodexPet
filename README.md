@@ -3,7 +3,7 @@
 把《明日方舟》干员小人做成 Codex 桌面宠物。当前内置：**予愿安洁莉娜**。
 
 原生 Windows 实现：**MinGW C++17 + Direct3D 11 + DirectComposition + 官方 spine-cpp 3.8**。
-桌宠可作为本地 Codex 插件运行。发出第一条任务时自动启动，Codex 通过 Hooks 把状态、提问和回复摘要直接推送到干员头顶。窗口可见时以 60 FPS 为目标，隐藏时停止渲染。仅独立编辑器和逐帧预览工具使用 Electron。
+桌宠可作为本地 Codex 插件运行。发出第一条任务时自动启动，Codex 通过 Hooks 把状态、提问和回复摘要直接推送到干员头顶。窗口可见时以 60 FPS 为目标，隐藏时停止渲染。
 
 ![内置干员的七种状态](native/screenshots/states.png)
 
@@ -105,7 +105,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1
 
 ## 布局编辑器
 
-在同一 [GitHub Release](https://github.com/noaL02d/ArknightsOperators4CodexPet/releases/latest) 下载 `ArknightsPetLayoutEditor-<版本>-win64.zip`，解压后双击 `ArknightsPetLayoutEditor.exe`。编辑器自带运行时，与桌宠共用用户布局目录，可以解压到单独的位置。
+在 [GitHub Release](https://github.com/noaL02d/ArknightsOperators4CodexPet/releases/latest) 下载 `ArknightsPetLayoutEditor-<版本>-win64.zip`，完整解压后双击 `ArknightsPetLayoutEditor.exe`。编辑器与桌宠共用用户布局目录，可以解压到单独的位置。
+
+轻量版用 C++ 创建窗口，复用系统的 [Microsoft Edge WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)。如果电脑缺少运行时，打开编辑器时会提示下载。v1.3.0 原版编辑器自带 Electron。桌宠本身不需要这两种运行时。
 
 在源码目录中开发编辑器时，可以用以下命令启动：
 
@@ -113,7 +115,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1
 tools\layout-editor\start.cmd
 ```
 
-启动脚本优先使用项目里已安装的 Electron，找不到时会调用 `npx --yes electron@38`。
+这个开发脚本优先使用项目里已安装的 Electron，找不到时会调用 `npx --yes electron@38`。单独构建轻量版可运行 `powershell -NoProfile -ExecutionPolicy Bypass -File native/package-release.ps1 -EditorOnly`。
 
 - 左侧先选干员，再选状态，可预览已映射动画、拖动时间轴；滚轮缩放画布
 - 世界原点 = 骨架脚底中心，黄色虚线标记共用基线，十字标记髋部或躯干中心，红色 X 轴 / 绿色 Y 轴，50 单位网格
@@ -151,7 +153,7 @@ public/
   assets/operators/<id>/  干员资源（pet.json + Spine 模型 + 头像）
   vendor/                 spine-arknights.js（参考运行时）与许可证
 tools/
-  layout-editor/          布局编辑器（Electron + 官方运行时）
+  layout-editor/          布局编辑器（C++ + WebView2 + Spine JS）
   spine-preview/          逐帧渲染对比工具（Electron + 官方运行时）
 scripts/operator-template.mjs   从本地资源生成或校验干员配置
 scripts/test-native.ps1         独立临时目录中的验证脚本

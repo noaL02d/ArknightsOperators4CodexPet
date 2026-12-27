@@ -28,7 +28,7 @@ native\build\ArknightsPet.exe --selftest
 - `native/src/session.{h,cpp}`：合并插件推送、rollout 变更和只读 SQLite 回执
 - `native/src/card_window.{h,cpp}`：消息窗口（GDI 画到 DIB + UpdateLayeredWindow）
 - `native/src/codex_ui.{h,cpp}`：计划询问的 Windows UI Automation 提交桥
-- `tools/layout-editor/`：Electron 布局编辑器（官方 JS 运行时），导出 `layout.json`
+- `tools/layout-editor/`：布局编辑器（发布版 C++ / WebView2，开发模式可用 Electron，共用 Spine JS），导出 `layout.json`
 - `tools/spine-preview/`：逐帧渲染对比工具
 
 ## 不变量（改之前先读）

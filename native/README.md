@@ -13,7 +13,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1 -Console   
 
 两种构建都生成 `build/ArknightsPet.exe` 与 `build/assets`。
 普通构建同时生成 `../release/ArknightsPet-win64.zip`，`-Version` 可在包名中加入版本号。
-加 `-WithEditor` 会额外生成独立的布局编辑器 ZIP，首次打包需要下载 Electron 运行时。
+加 `-WithEditor` 会额外生成独立的布局编辑器 ZIP，首次打包下载并校验 WebView2 SDK。编辑器复用系统的 WebView2 运行时。单独打包见 [编辑器说明](../tools/layout-editor/README.md)。
 `-Console` 用于调试，跳过 ZIP 打包。
 构建脚本会按源文件和头文件时间戳增量编译。桌宠、Spine 和 SQLite 分别检查各自的头文件，切换 `-Console` 会重建全部对象。
 

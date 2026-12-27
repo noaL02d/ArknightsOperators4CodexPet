@@ -1,7 +1,7 @@
 # tools
 
-两个 Electron 小工具，都用官方 `public/vendor/spine-arknights.js` 渲染，
-用来对照原生实现、调试动画和调整布局。需要 Node.js 18+（`npx electron@38` 首次会下载 Electron）。
+两个工具都用官方 `public/vendor/spine-arknights.js` 渲染，方便对照桌宠、调试动画和调整布局。
+[轻量版布局编辑器](layout-editor/README.md) 使用 C++ 和系统 WebView2。下方的源码启动脚本使用 Node.js 18+ 和 Electron。
 
 ## layout-editor · 布局编辑器
 
@@ -14,7 +14,7 @@ tools\layout-editor\start.cmd
 - 动态头部包围盒（青色虚线）、耳尖水平线（黄色虚线）
 - 拖拽或直接输入：圆点 / 消息窗口 / 人物偏移
 - 当前状态整个动画的头部框四边（上/下/左/右）最小、最大、平均值
-- 导出 `layout.json`（仓库根目录 + `%APPDATA%\ArknightsOperators4CodexPet\operators\<id>\`）
+- 自动保存到 `%APPDATA%\ArknightsOperators4CodexPet\operators\<id>\layout.json`，导出副本到 EXE 同级目录（源码模式为仓库根目录）
 
 `layout.json` 结构：
 

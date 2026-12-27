@@ -92,7 +92,7 @@ native\build\ArknightsPet.exe --assets public\assets --operator my_operator --sn
 
 ## 运行路径
 
-1. `operator` 发现并解析干员。`SpinePlayer` 读取图集和骨骼，再由 `resolveClips` 生成有效动作。桌宠和编辑器的自动映射规则分别位于 `native/src/operator.cpp` 和 `tools/operators.cjs`，修改后同步运行两端测试。
+1. `operator` 发现并解析干员。`SpinePlayer` 读取图集和骨骼，再由 `resolveClips` 生成有效动作。桌宠和编辑器的自动映射规则分别位于 `native/src/operator.cpp` 和 `tools/layout-editor/resolve-animations.js`，修改后同步运行两端测试。
 2. `PetStateMachine` 只处理可用动作和状态。菜单、侧键和鼠标交互都生成 `PetPlan`。后台线程准备新干员，窗口线程在准备完成后切换。仅设备资源创建在后台执行，D3D 即时上下文属于窗口线程。
 3. `Renderer` 将顶点和索引合并到同一动态缓冲，每批映射一次，追加写入，填满后从头换页，按绘制顺序切换纹理与混合。保留直通 Alpha、凸多边形裁剪和非阻塞 Present。命中缓存使用每个附件的包围盒和索引。
 4. `SessionWatcher` 等待命名管道和目录变更通知。`SessionMonitor` 合并推送和文件增量，生成会话快照。SQLite 仅读取回执。`NotificationController` 按会话、轮次或工具调用去重。
@@ -128,7 +128,7 @@ native\build\ArknightsPet.exe --assets public\assets --operator my_operator --sn
 
 从仓库根目录执行 `scripts/test-native.ps1 -Stress`。脚本在忽略的构建目录生成单模型和双模型样例，检查状态机、坐标、模拟通知、异步询问、历史目录变更和 100 次加载后的纹理数量。测试复用内置干员的模型，覆盖配置组合，不能代替另一套独立骨骼的验收。
 
-编辑器可通过 `node_modules\electron\dist\electron.exe tools/layout-editor/main.js --smoke-test` 隐藏运行，依次加载状态并试播一次衔接。发布包中的编辑器直接加 `--smoke-test` 即可。
+轻量版编辑器通过 `ArknightsPetLayoutEditor.exe --smoke-test` 隐藏运行，依次加载状态并试播衔接。加 `--test-save` 会在临时目录验证自动保存、导出和回读。Electron 开发模式可用 `node_modules\electron\dist\electron.exe tools/layout-editor/main.js --smoke-test` 验证预览。
 
 用 `--snapshot out.png --form base --base sit --action click --frames 180 --trace-placement` 可逐帧检查共用基准、实际髋骨、圆点和卡片锚点（屏幕像素），以及模型固定偏移（世界单位）。`--benchmark-update 30000` 单独测量动画更新，不含绘制和 GPU 提交。
 
