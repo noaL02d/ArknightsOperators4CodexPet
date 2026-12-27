@@ -14,6 +14,15 @@ function Invoke-PetCheck {
   if ($LASTEXITCODE) { throw "Failed ($LASTEXITCODE) $args" }
   return $log
 }
+function Get-FixedMarkers($Log, $Frames) {
+  foreach ($key in @('dot', 'card')) {
+    $samples = @($Log -match "^$key ")
+    if ($samples.Count -ne $Frames -or @($samples | Select-Object -Unique).Count -ne 1) {
+      throw "Unstable or missing $key position over $Frames frames"
+    }
+    $samples[0]
+  }
+}
 try {
   New-Item -ItemType Directory -Path $packages -Force | Out-Null
   Copy-Item -LiteralPath $source -Destination (Join-Path $packages 'char_1015_aglna2') -Recurse
@@ -32,10 +41,21 @@ try {
   $null = Invoke-PetCheck --selftest-questions
   & node (Join-Path $PSScriptRoot 'test-watcher.mjs') $Exe
   if ($LASTEXITCODE) {throw 'Session watcher test failed'}
+  & node (Join-Path $PSScriptRoot 'test-hooks.mjs') $Exe
+  if ($LASTEXITCODE) {throw 'Codex hook test failed'}
+  & node -e "process.exit(require('node:module').isBuiltin('node:sqlite') ? 0 : 1)"
+  if ($LASTEXITCODE -eq 0) {
+    & node (Join-Path $PSScriptRoot 'test-receipts.mjs') $Exe
+    if ($LASTEXITCODE) {throw 'Codex read receipt test failed'}
+  } else {
+    Write-Warning 'Skipping receipt integration test. It needs node:sqlite (Node.js 22.13+).'
+  }
+  $markers = @{}
   foreach ($state in @('stand','sit','lie','default','skill1','skill2','skill3')) {
     $form = if ($state -in @('stand','sit','lie')) {'base'} else {'battle'}
     $png = Join-Path $fixture "$state.png"
     $log = Invoke-PetCheck --snapshot $png --form $form --base $state --battle $state --dot --scale 1 --frames 300 --trace-placement
+    $markers[$state] = Get-FixedMarkers $log 300
     $anchors = @($log -match '^anchor ' | Select-Object -Unique)
     $offsets = @($log -match '^offset ' | Select-Object -Unique)
     if ($anchors.Count -ne 1 -or $anchors[0] -ne 'anchor 190.500 242.000') {throw "Origin changed in $state"}
@@ -58,6 +78,20 @@ try {
   $travel = $takeoff -match '^hip ' | ForEach-Object { [double]($_ -split ' ')[2] } | Measure-Object -Maximum -Minimum
   if ($travel.Maximum - $travel.Minimum -lt 50) {throw 'Takeoff travel suppressed'}
   $interaction = Invoke-PetCheck --snapshot (Join-Path $fixture 'sit-interact.png') --form base --base sit --action click --frames 180 --trace-placement --scale 1
+  if (Compare-Object $markers.sit (Get-FixedMarkers $interaction 180)) {throw 'Markers moved during interaction'}
+  foreach ($action in @('click', 'drag')) {
+    $log = Invoke-PetCheck --snapshot (Join-Path $fixture "skill3-$action.png") --form battle --battle skill3 --action $action --dot --frames 180 --trace-placement --scale 1
+    if (Compare-Object $markers.skill3 (Get-FixedMarkers $log 180)) {throw "Markers moved during $action"}
+  }
+  $left = Invoke-PetCheck --snapshot (Join-Path $fixture 'left.png') --form battle --battle skill3 --left --dot --frames 30 --trace-placement --scale 1
+  $mirrored = Get-FixedMarkers $left 30
+  foreach ($i in 0,1) {
+    $a = $markers.skill3[$i] -split ' '
+    $b = $mirrored[$i] -split ' '
+    if ($a[2] -ne $b[2] -or [Math]::Abs([double]$a[1] + [double]$b[1] - 381) -gt 0.002) {
+      throw "Incorrectly mirrored $($a[0])"
+    }
+  }
   $ys = $interaction -match '^hip ' | ForEach-Object { [double]($_ -split ' ')[2] } | Measure-Object -Minimum -Maximum
   if ($ys.Count -ne 180 -or $ys.Minimum -lt 235 -or $ys.Maximum -gt 249) {throw 'Jump during sit / interact'}
   foreach ($kind in @('list','question','plan')) {

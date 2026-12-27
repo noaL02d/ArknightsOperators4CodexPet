@@ -22,6 +22,7 @@ struct PetPlan {
   std::vector<Step> steps;
   DragMode dragMode = DragMode::None;
   bool busy = false;
+  std::string idleKey;  // Retain the selected pose even when the loop is a movement clip.
 };
 
 // Keys are semantic names, never Spine clip names.
@@ -124,6 +125,6 @@ class PetStateMachine {
     busy = !drag && !steps.empty();
     dragMode = drag ? DragMode::Move : DragMode::None;
     steps.push_back({form, move.empty() ? caps.idle[index(form)] : move, true});
-    return {std::move(steps), dragMode, busy};
+    return {std::move(steps), dragMode, busy, caps.idle[index(form)]};
   }
 };

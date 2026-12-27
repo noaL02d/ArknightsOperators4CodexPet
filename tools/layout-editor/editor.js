@@ -168,28 +168,24 @@ function boundsOf(target, pattern) {
   return found ? { minX, minY, maxX, maxY } : null;
 }
 
-function poseAt(data, name, time) {
-  const probe = new spine.Skeleton(data);
-  const probeState = new spine.AnimationState(new spine.AnimationStateData(data));
-  probeState.setAnimation(0, name, true);
-  probeState.update(time);
-  probeState.apply(probe);
-  placeProbe(probe, data, name);
-  probe.updateWorldTransform();
-  const head = boundsOf(probe,headMatch);
-  const ears = boundsOf(probe,earMatch);
-  return { head, ears };
+function positionMarkers(key, form, entry, overrides = {}) {
+  const { x, y, markers } = placement[form].get(manifest.animations[form][key]);
+  const unit = worldPerPixel() * dpr;
+  const dx = x + entry.body.x, dy = y + entry.body.y;
+  if (!overrides.dot && drag?.target !== 'dot') {
+    entry.dot.x = dx + markers.maxX + 14 * unit;
+    entry.dot.y = dy + markers.maxY + 4 * unit;
+  }
+  if (!overrides.card && drag?.target !== 'card') {
+    entry.card.x = dx + (markers.minX + markers.maxX) / 2;
+    entry.card.y = dy + markers.top;
+  }
 }
 
 function defaultsFor(key, form) {
-  const name = manifest.animations[form][key];
-  const { head, ears } = poseAt(models[form], name, 0.3);
-  const dot = { x: (head ? head.maxX : 0) + 10*worldPerPixel()*dpr, y: (head ? head.maxY : 0) };
-  const card = {
-    x: head ? (head.minX + head.maxX) * 0.5 : 0,
-    y: ears ? ears.maxY : head ? head.maxY : 0,
-  };
-  return { dot, card, body: { x: 0, y: 0 } };
+  const entry = { dot: {}, card: {}, body: { x: 0, y: 0 } };
+  positionMarkers(key, form, entry);
+  return entry;
 }
 
 function worldPerPixel() {
@@ -550,7 +546,7 @@ function drawOverlay(head, ears) {
 }
 
 // The same fixed origin and sampling rules as SpinePlayer::loadModel.
-function measureOffset(data, name) {
+function measurePlacement(data, name, idle, shared) {
   const clip = data.findAnimation(name);
   const samples = Math.max(4, Math.min(40, Math.trunc(clip.duration * 12)));
   const probe = new spine.Skeleton(data);
@@ -558,11 +554,26 @@ function measureOffset(data, name) {
   const track = new spine.AnimationState(new spine.AnimationStateData(data));
   track.setAnimation(0, name, false);
   let x = 0, y = 0, count = 0;
+  let head, fallback, earTop = -Infinity;
+  function extend(box, sample) {
+    if (!sample) return box;
+    if (!box) return sample;
+    box.minX = Math.min(box.minX, sample.minX);
+    box.maxX = Math.max(box.maxX, sample.maxX);
+    box.maxY = Math.max(box.maxY, sample.maxY);
+    return box;
+  }
   for (let n = 0; n < samples; n++) {
     if (n) track.update(clip.duration / samples);
     track.apply(probe);
     limitRoot(probe);
     probe.updateWorldTransform();
+    if (idle) {
+      head = extend(head, boundsOf(probe, headMatch));
+      if (!head) fallback = extend(fallback, boundsOf(probe, bodyMatch) || boundsOf(probe));
+      earTop = Math.max(earTop, boundsOf(probe, earMatch)?.maxY ?? -Infinity);
+    }
+    if (shared) continue;
     if (hip?.active) {
       x += hip.worldX;
       y += hip.worldY;
@@ -574,22 +585,47 @@ function measureOffset(data, name) {
     }
     count++;
   }
-  return count ? { x: -x / count, y: anchorY - y / count } : { x: 0, y: 0 };
+  const offset = shared ?? (count ? { x: -x / count, y: anchorY - y / count } : { x: 0, y: 0 });
+  if (!idle) return offset;
+  const markers = head || fallback || {
+    minX: -offset.x, maxX: -offset.x, maxY: (manifest.referenceHeight || 520) * .74 - offset.y,
+  };
+  markers.top = Math.max(markers.maxY, earTop);
+  return { x: offset.x, y: offset.y, markers };
 }
 
 function preparePlacement() {
   for (const [form, data] of Object.entries(models)) {
     const names = manifest.animations[form];
-    const first = STATES.find(state => state.form === form);
-    if (!first) {
+    const idles = new Set(STATES.filter(state => state.form === form).map(state => names[state.key]));
+    if (!idles.size) {
       delete models[form];
       continue;
     }
-    const shared = form === 'battle' ? measureOffset(data, names[first.key]) : null;
-    for (const name of new Set(Object.values(names))) {
-      placement[form].set(name, shared ?? measureOffset(data, name));
+    // Combat shares a body offset, but each idle has its own head and ear envelope.
+    let shared;
+    for (const name of new Set([...idles, ...Object.values(names)])) {
+      const idle = idles.has(name);
+      const pose = shared && !idle ? shared : measurePlacement(data, name, idle, shared);
+      placement[form].set(name, pose);
+      if (form === 'battle' && !shared) shared = { x: pose.x, y: pose.y };
     }
   }
+}
+
+function positionScene() {
+  if (!preview) applyBody();
+  const displayed = preview ? preview.skeleton : skeleton;
+  displayed.scaleX=facing;
+  limitRoot(displayed);
+  displayed.updateWorldTransform();
+  const head = boundsOf(displayed, headMatch), ears = boundsOf(displayed, earMatch);
+  const hip = displayed.findBone(hipBone);
+  const body = !hip?.active ? boundsOf(displayed, bodyMatch) || head || boundsOf(displayed) : null;
+  bodyPoint = hip?.active ? {x: hip.worldX, y: hip.worldY}
+    : body ? {x: (body.minX + body.maxX) / 2, y: (body.minY + body.maxY) / 2} : null;
+  positionMarkers(current.key, current.form, layout[current.key], savedStates[current.key]);
+  return { displayed, head, ears };
 }
 
 function frame(now) {
@@ -603,31 +639,9 @@ function frame(now) {
     const time = animState.getCurrent(0).getAnimationTime();
     timeInput.value = String(Math.round(time * 1000));
   }
-  if (!preview) applyBody();
-  const displayed = preview ? preview.skeleton : skeleton;
-  displayed.scaleX=facing;
-  limitRoot(displayed);
-  displayed.updateWorldTransform();
-  const head = boundsOf(displayed, headMatch), ears = boundsOf(displayed, earMatch);
-  const hip = displayed.findBone(hipBone);
-  const body = !hip?.active || !head ? boundsOf(displayed, bodyMatch) || head || boundsOf(displayed) : null;
-  bodyPoint = hip?.active ? {x: hip.worldX, y: hip.worldY}
-    : body ? {x: (body.minX + body.maxX) / 2, y: (body.minY + body.maxY) / 2} : null;
-  const entry = layout[current.key], overrides = savedStates[current.key] || {};
-  const anchor = head || body;
-  const unit = worldPerPixel() * dpr;
+  const { displayed, head, ears } = positionScene();
   camX = 0;
-  camY = (manifest.referenceHeight || 520) * .54 - 8 * unit;
-  if (anchor) {
-    if (!overrides.dot && drag?.target !== 'dot') {
-      entry.dot.x = (facing > 0 ? anchor.maxX : -anchor.minX) + 14 * unit;
-      entry.dot.y = anchor.maxY + 4 * unit;
-    }
-    if (!overrides.card && drag?.target !== 'card') {
-      entry.card.x = (anchor.minX + anchor.maxX) * facing / 2;
-      entry.card.y = Math.max(ears?.maxY ?? -Infinity, anchor.maxY);
-    }
-  }
+  camY = (manifest.referenceHeight || 520) * .54 - 8 * worldPerPixel() * dpr;
   camera.position.x=camX;
   camera.position.y=camY;
   camera.zoom = worldPerPixel();
@@ -643,18 +657,29 @@ function frame(now) {
   if (!frame.ready) {
     frame.ready=true;
     if (new URLSearchParams(location.search).has('smoke')) {
+      function markerPositions() {
+        positionScene();
+        const { dot, card } = layout[current.key];
+        const coords = [dot.x, dot.y, card.x, card.y];
+        if (!coords.every(Number.isFinite)) throw new Error('Invalid markers: ' + current.key);
+        return coords.join(',');
+      }
       for (const state of STATES) {
         setState(state);
-        applyBody();
+        const markers = markerPositions();
         const x = skeleton.x, y = skeleton.y;
         seek(animDuration * .6);
-        applyBody();
+        if (markerPositions() !== markers) throw new Error('Unstable markers: ' + state.key);
         if (!Number.isFinite(x+y) || skeleton.x !== x || skeleton.y !== y)
           throw new Error('Unstable placement: ' + animName);
         if (!Number.isFinite(animDuration)) throw new Error('Invalid animation duration');
       }
+      const markers = markerPositions();
       beginTransitionPreview();
-      for (let i=0;i<24;i++) updateTransitionPreview(.03);
+      for (let i = 0; i < 24; i++) {
+        updateTransitionPreview(.03);
+        if (markerPositions() !== markers) throw new Error('Unstable transition markers');
+      }
       stopTransitionPreview();
     }
     ipcRenderer.send('preview-ready',null);

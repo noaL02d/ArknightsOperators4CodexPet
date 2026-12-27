@@ -11,7 +11,8 @@ mkdirSync(old,{recursive:true});
 writeFileSync(path.join(dir,'session_index.jsonl'),'');
 const log = path.join(old,'rollout-2020-01-01T01-01-01-'+randomUUID()+'.jsonl');
 const proc = spawn(process.argv[2] || 'native/build/ArknightsPet.exe',['--watch-test'],{
-  windowsHide:true,env:{...process.env,CODEX_HOME:dir,APPDATA:dir},stdio:['ignore','pipe','inherit']
+  windowsHide:true,env:{...process.env,CODEX_HOME:dir,APPDATA:dir,
+    ARKNIGHTS_PET_TEST_PIPE:randomUUID().replaceAll('-','')},stdio:['ignore','pipe','inherit']
 });
 const lines = createInterface({input:proc.stdout});
 let last=0;

@@ -1,0 +1,45 @@
+{
+  "description": "在 Windows 上向当前用户的桌宠推送状态和提问。",
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [
+        { "type": "command", "command": "exit 0", "commandWindows": "& \"$env:PLUGIN_ROOT\\ArknightsPetHook.exe\" --launch", "async": true, "timeout": 4 }
+      ] }
+    ],
+    "PreToolUse": [
+      { "matcher": "^(request_user_input(_async)?|send_message_to_user_async)$", "hooks": [
+        { "type": "command", "command": "exit 0", "commandWindows": "& \"$env:PLUGIN_ROOT\\ArknightsPetHook.exe\"", "async": true, "timeout": 3 }
+      ] }
+    ],
+    "PostToolUse": [
+      { "matcher": "^request_user_input(_async)?$", "hooks": [
+        { "type": "command", "command": "exit 0", "commandWindows": "& \"$env:PLUGIN_ROOT\\ArknightsPetHook.exe\"", "async": true, "timeout": 3 }
+      ] }
+    ],
+    "PermissionRequest": [
+      { "hooks": [
+        { "type": "command", "command": "exit 0", "commandWindows": "& \"$env:PLUGIN_ROOT\\ArknightsPetHook.exe\"", "async": true, "timeout": 3 }
+      ] }
+    ],
+    "PreModelRequest": [
+      { "hooks": [
+        { "type": "command", "command": "exit 0", "commandWindows": "& \"$env:PLUGIN_ROOT\\ArknightsPetHook.exe\"", "async": true, "timeout": 3 }
+      ] }
+    ],
+    "Stop": [
+      { "hooks": [
+        { "type": "command", "command": "exit 0", "commandWindows": "& \"$env:PLUGIN_ROOT\\ArknightsPetHook.exe\"", "timeout": 3 }
+      ] }
+    ],
+    "Interrupt": [
+      { "hooks": [
+        { "type": "command", "command": "exit 0", "commandWindows": "& \"$env:PLUGIN_ROOT\\ArknightsPetHook.exe\"", "timeout": 3 }
+      ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [
+        { "type": "command", "command": "exit 0", "commandWindows": "& \"$env:PLUGIN_ROOT\\ArknightsPetHook.exe\"", "timeout": 3 }
+      ] }
+    ]
+  }
+}

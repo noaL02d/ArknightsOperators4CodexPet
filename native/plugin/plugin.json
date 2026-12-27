@@ -1,0 +1,11 @@
+{
+  "name": "arknights-pet",
+  "version": "1.0.4",
+  "description": "提交任务时启动 Windows 干员桌宠，推送本地 Codex 任务状态、提问、审批提醒和回复摘要。",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "明日方舟桌宠",
+    "shortDescription": "在干员头顶显示 Codex 任务和提问",
+    "category": "Productivity"
+  }
+}

@@ -113,7 +113,6 @@ struct App {
                           std::chrono::system_clock::now().time_since_epoch())
                           .count();
   bool notifyOnShow = false;
-  int cardSide = -1;
   Texture2D* numberTexture = nullptr;
   int number = 0;
   std::shared_ptr<UiSubmission> submission;
@@ -124,6 +123,7 @@ struct App {
   std::wstring configPath;
   std::wstring exePath;
   bool codexRunning = false;
+  SessionMode sessionMode = SessionMode::Desktop;
   bool userHidden = false;
   bool dragging = false;
   bool dragMoved = false;
@@ -170,7 +170,8 @@ bool isCodexRunning() {
   bool found = false;
   if (Process32FirstW(snapshot, &entry)) {
     do {
-      if (_wcsicmp(entry.szExeFile, L"ChatGPT.exe") == 0) {
+      if (_wcsicmp(entry.szExeFile, L"ChatGPT.exe") == 0 ||
+          _wcsicmp(entry.szExeFile, L"Codex.exe") == 0) {
         found = true;
         break;
       }
@@ -375,21 +376,9 @@ bool computeCardPosition(int& x, int& y) {
   if (!g_app.pet->player.cardAnchor(centerClient, lineClient)) return false;
   POINT anchor{g_app.windowPosition.x + static_cast<LONG>(std::lround(centerClient)),
                g_app.windowPosition.y + static_cast<LONG>(std::lround(lineClient))};
-  x = anchor.x - width / 2;
-  y = anchor.y - height - static_cast<int>(std::lround(14 * g_app.dpiScale));
-  HMONITOR monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
-  MONITORINFO info{};
-  info.cbSize = sizeof(info);
-  if (GetMonitorInfoW(monitor, &info)) {
-    RECT pet{};
-    GetWindowRect(g_app.window, &pet);
-    int inset = int(std::lround(8 * g_app.dpiScale));
-    InflateRect(&info.rcWork, -inset, -inset);
-    auto point = placeCard(info.rcWork, pet, anchor, width, height,
-                           LONG(std::lround(12 * g_app.dpiScale)), g_app.cardSide);
-    x = point.x;
-    y = point.y;
-  }
+  const auto point = placeCard(anchor, width, height, g_app.dpiScale);
+  x = point.x;
+  y = point.y;
   return true;
 }
 
@@ -408,7 +397,7 @@ void followCard() {
   if (!computeCardPosition(targetX, targetY)) return;
   RECT current{};
   GetWindowRect(g_app.card.hwnd(), &current);
-  if (std::abs(current.left - targetX) > 2 || std::abs(current.top - targetY) > 2) {
+  if (current.left != targetX || current.top != targetY) {
     g_app.card.moveTo(targetX, targetY);
   }
 }
@@ -803,8 +792,9 @@ void showTrayMenu(HWND window) {
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING | (g_app.config.alwaysOnTop ? MF_CHECKED : 0), kCmdToggleTop,
               L"始终置顶");
-  AppendMenuW(menu, MF_STRING | (g_app.config.autostart ? MF_CHECKED : 0), kCmdToggleAutostart,
-              L"随 Windows 启动");
+  if (g_app.sessionMode != SessionMode::Plugin)
+    AppendMenuW(menu, MF_STRING | (g_app.config.autostart ? MF_CHECKED : 0), kCmdToggleAutostart,
+                L"随 Windows 启动");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kCmdQuit, L"退出");
 
@@ -1058,9 +1048,18 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case CardWindow::kDismiss:
       g_app.card.hide();
       return 0;
-    case kSessionsChanged:
-      if (g_app.sessionWatcher.takeLatest(g_app.sessions)) syncCard();
+    case kSessionsChanged: {
+      if (!g_app.sessionWatcher.takeLatest(g_app.sessions)) return 0;
+      if (g_app.sessionMode == SessionMode::Plugin && !g_app.sessions.hookActive) {
+        PostMessageW(window, WM_CLOSE, 0, 0);
+      } else if (g_app.sessions.hookActive && !g_app.codexRunning) {
+        g_app.codexRunning = true;
+        updateVisibility();
+      } else {
+        syncCard();
+      }
       return 0;
+    }
     case WM_TIMER:
       if (wParam == kLoadTimer && g_app.loading.valid() && !g_app.dragging &&
           g_app.loading.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
@@ -1076,7 +1075,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
       }
       if (wParam == kTimerWatch) {
-        bool running = isCodexRunning();
+        bool running = g_app.sessions.hookActive || isCodexRunning();
         if (running != g_app.codexRunning) {
           g_app.codexRunning = running;
           updateVisibility();
@@ -1221,9 +1220,11 @@ int runSnapshot(const std::wstring& outputPath) {
       g_app.pet->player.play(sm.dragStart());
     else if (actionKey == "toggle")
       g_app.pet->player.play(sm.toggleForm());
-    else if (g_app.pet->manifest.animations[int(sm.form)].count(actionKey))
-      g_app.pet->player.play(PetPlan{{Step{sm.form, actionKey, true}}});
-    else
+    else if (g_app.pet->manifest.animations[int(sm.form)].count(actionKey)) {
+      auto preview = sm.idlePlan();
+      preview.steps.back().anim = actionKey;
+      g_app.pet->player.play(preview);
+    } else
       return 5;
   }
   for (int i = 0; i < snapshotFrames; ++i) {
@@ -1281,7 +1282,8 @@ bool runSelfTest() {
   PetStateMachine sm;
   sm.caps = g_app.pet->manifest.caps;
   sm.reset(Form::Base, BaseState::Stand, BattleState::Default);
-  testPlan(sm, "base idle", sm.idlePlan());
+  const auto idle = sm.idlePlan();
+  testPlan(sm, "base idle", idle);
   testPlan(sm, "base click", sm.click());
   testPlan(sm, "base drag start", sm.dragStart());
   testPlan(sm, "base drag end", sm.dragEnd());
@@ -1317,7 +1319,7 @@ bool runSelfTest() {
       sm.markIdle();
       for (auto plan :
            {sm.click(), sm.dragStart(), sm.dragEnd(), sm.cycleState(), sm.toggleForm()}) {
-        if (plan.steps.empty() || !plan.steps.back().loop) return false;
+        if (plan.steps.empty() || !plan.steps.back().loop || plan.idleKey.empty()) return false;
         for (const auto& step : plan.steps)
           if (!g_app.pet->manifest.animations[int(step.model)].count(step.anim)) return false;
       }
@@ -1338,16 +1340,35 @@ bool runSelfTest() {
   if (!events.update(v, 30) || events.update(v, 30)) return false;
   v.pending.push_back({"test", "title", "call"});
   if (!events.update(v, 30) || events.update(v, 30)) return false;
-  int side = -1;
-  auto point =
-      placeCard({-1920, 0, 0, 1080}, {-1900, 0, -1700, 210}, {-1800, 50}, 320, 440, 12, side);
-  if (side != 1 || point.x < -1920 || point.y < 0 || point.x + 320 > 0) return false;
+  v.visible.front().turnId = "turn-id";
+  if (!events.update(v, 30)) return false;
+  v.visible.front().completedAt++;
+  if (events.update(v, 30)) return false;
+  v.visible.front().noticeId = "notice-id";
+  if (!events.update(v, 30) || events.update(v, 30)) return false;
+  // A custom anchor can itself be outside the pet's client area.
+  auto& player = g_app.pet->player;
+  player.setViewport(200, 200, 1.f);
+  PetLayout layout;
+  auto& marker = layout.states[idle.idleKey];
+  marker.hasCard = true;
+  player.screenToWorld(-20, -10, marker.cardX, marker.cardY);
+  player.setLayout(std::move(layout));
+  player.play(idle);
   for (float scale : {1.f, 1.25f, 1.5f, 2.f}) {
-    CardWindow preview;
+    g_app.dpiScale = scale;
+    auto& preview = g_app.card;
     PendingRequest request{"test", "title", "call"};
     request.questions.push_back({"q", "", std::string(2048, 'A'), true, {{"a", "b"}}});
     preview.setPending({request}, scale, true);
     bool ok = preview.width() == int(320 * scale) && preview.height() == int(440 * scale);
+    // Move from visible to partially and fully above the screen, then back.
+    for (POINT pet : {POINT{600, 960}, POINT{-1780, 60}, POINT{50, 0}, POINT{600, 960}}) {
+      g_app.windowPosition = pet;
+      int x = 0, y = 0;
+      ok = ok && computeCardPosition(x, y) && x == pet.x - 20 - int(160 * scale) &&
+           y == pet.y - 10 - int(452 * scale);
+    }
     preview.setMessages(std::vector<SessionMessage>(16), scale);
     ok = ok && preview.height() == int(440 * scale) && preview.rowCount() == 16;
     preview.destroy();
@@ -1391,6 +1412,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   for (int i = 1; i < argc; ++i) {
     if (_wcsicmp(argv[i], L"--benchmark-window") == 0 && i + 1 < argc) {
       windowFrames = std::clamp(_wtoi(argv[++i]), 60, 36000);
+    } else if (_wcsicmp(argv[i], L"--plugin") == 0) {
+      g_app.sessionMode = SessionMode::Plugin;
+    } else if (_wcsicmp(argv[i], L"--hooks-only") == 0) {
+      g_app.sessionMode = SessionMode::HooksOnly;
     } else if (_wcsicmp(argv[i], L"--watch-test") == 0) {
       watchTest = true;
     } else if (_wcsicmp(argv[i], L"--assets") == 0 && i + 1 < argc) {
@@ -1461,16 +1486,28 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
   if (watchTest) {
     // The fixture harness uses a private CODEX_HOME. Never open or submit a question here.
-    if (!_wgetenv(L"CODEX_HOME")) return 2;
+    if (!_wgetenv(L"CODEX_HOME") || !_wgetenv(L"ARKNIGHTS_PET_TEST_PIPE")) return 2;
     HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    g_app.sessionWatcher.start([ready] { SetEvent(ready); });
-    printf("watching\n");
+    g_app.sessionWatcher.start([ready] { SetEvent(ready); }, g_app.sessionMode,
+                               [] { printf("watching\n"); });
     int stage = 0;
-    ULONGLONG until = GetTickCount64() + 10000;
+    ULONGLONG until = GetTickCount64() + 15000;
     while (GetTickCount64() < until && stage < 3) {
       if (WaitForSingleObject(ready, 150) != WAIT_OBJECT_0 ||
           !g_app.sessionWatcher.takeLatest(g_app.sessions))
         continue;
+      if (g_app.sessionMode != SessionMode::Desktop) {
+        int running = 0, waiting = 0, done = 0, failed = 0;
+        for (const auto& m : g_app.sessions.visible) {
+          running += m.status == SessionStatus::Running;
+          waiting += m.status == SessionStatus::Waiting;
+          done += m.status == SessionStatus::Done;
+          failed += m.status == SessionStatus::Failed;
+        }
+        printf("view %d %d %d %d\n", running, waiting, done, failed);
+        if (g_app.sessions.visible.empty()) stage = 3;
+        continue;
+      }
       if ((stage == 0 && g_app.sessions.hasRunning) || (stage == 1 && g_app.sessions.hasWaiting) ||
           (stage == 2 && g_app.sessions.hasUnread && !g_app.sessions.hasWaiting))
         printf("stage %d\n", ++stage);
@@ -1482,10 +1519,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   if (!cardPreview.empty()) {
     auto& card = g_app.card;
     if (cardPreview == L"list") {
-      card.setMessages({{"a", "桌面宠物布局设计", SessionStatus::Waiting, 1700000000000},
+      card.setMessages({{"a", "桌面宠物布局设计", SessionStatus::Waiting, 1700000000000, 0, false,
+                         "需要下载布局编辑器的运行时。\n请在 Codex 中确认是否允许联网。", true},
                         {"b", "整理本周项目进展", SessionStatus::Failed, 0, 1700000000000},
-                        {"c", "导出动画预览", SessionStatus::Running, 1700000000000},
-                        {"d", "更新干员配置", SessionStatus::Done, 0, 1700000000000}},
+                        {"c", "导出动画预览", SessionStatus::Running, 1700000000000, 0, false,
+                         "七种状态的截图已导出，正在检查提示点的位置。"},
+                        {"d", "更新干员配置", SessionStatus::Done, 0, 1700000000000, false,
+                         "已更新动作映射。基建和战斗形态都已通过验证，切换干员后仍会保留各自的姿势、"
+                         "缩放比例和布局设置。可以从托盘菜单中重新扫描本地干员目录。"}},
                        1);
     } else if (cardPreview == L"question") {
       PendingRequest request{"test", "桌面宠物布局设计", "example"};
@@ -1696,14 +1737,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   }
   saveConfig();
   updateTrayIcon(NIM_ADD);
-  g_app.codexRunning = isCodexRunning();
+  g_app.codexRunning = g_app.sessionMode != SessionMode::Desktop || isCodexRunning();
   if (g_app.codexRunning) {
     ShowWindow(g_app.window, SW_SHOWNOACTIVATE);
   }
   updateFrameTimer();
   g_app.sessionWatcher.start(
-      [window = g_app.window] { PostMessageW(window, kSessionsChanged, 0, 0); });
-  SetTimer(g_app.window, kTimerWatch, 2000, nullptr);
+      [window = g_app.window] { PostMessageW(window, kSessionsChanged, 0, 0); },
+      g_app.sessionMode);
+  if (g_app.sessionMode == SessionMode::Desktop)
+    SetTimer(g_app.window, kTimerWatch, 2000, nullptr);
   SetTimer(g_app.window, kTimerLayout, 1200, nullptr);
   MSG message{};
   while (!g_app.quitting) {

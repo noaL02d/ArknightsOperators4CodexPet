@@ -80,6 +80,21 @@ std::wstring cleanText(const std::string& text) {
   return value;
 }
 
+std::wstring summaryText(const std::string& text) {
+  std::wstring value;
+  bool space = false;
+  for (wchar_t c : widen(text)) {
+    if (c <= L' ' || c == L'\u2028' || c == L'\u2029') {
+      space = !value.empty();
+      continue;
+    }
+    if (space) value += L' ';
+    value += c;
+    space = false;
+  }
+  return value;
+}
+
 std::wstring trimWide(std::wstring value) {
   auto isSpace = [](wchar_t c) { return c == L' ' || c == L'\t' || c == L'\n' || c == L'\r'; };
   while (!value.empty() && isSpace(value.front())) value.erase(value.begin());
@@ -258,8 +273,8 @@ LRESULT CardWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
       if (mode_ == Mode::List && !messages_.empty()) {
         if (wParam == VK_UP || wParam == VK_DOWN) {
           hover_ = std::clamp(hover_ + (wParam == VK_DOWN ? 1 : -1), 0, int(messages_.size()) - 1);
-          scroll_ =
-              std::min(hover_ * dp(55), std::max(scroll_, (hover_ + 1) * dp(55) - viewportHeight_));
+          const auto& row = listRows_[hover_];
+          scroll_ = std::min(row.top, std::max(scroll_, row.bottom - viewportHeight_));
           clampScroll();
           layoutAndPaint();
         } else if (wParam == VK_RETURN && hover_ >= 0)
@@ -595,10 +610,29 @@ void CardWindow::showPending(size_t index) {
 }
 
 void CardWindow::resizeAndPaint() {
+  if (!dc_) dc_ = CreateCompatibleDC(nullptr);
+  if (!dc_) {
+    hide();
+    return;
+  }
   const int width = dp(kCardWidthDip);
-  const int height = mode_ == Mode::Question
-                         ? dp(kQuestionHeightDip)
-                         : std::min(dp(440), dp(62) + std::max(1, int(messages_.size())) * dp(55));
+  int height = dp(kQuestionHeightDip);
+  if (mode_ == Mode::List) {
+    listRows_.clear();
+    contentHeight_ = 0;
+    const auto font = cachedFont(dp(12), FW_NORMAL);
+    const int textWidth = width - dp(28) - dp(40);
+    const int maxDetail = 3 * measureText(dc_, font, L"文", textWidth);
+    for (const auto& message : messages_) {
+      auto detail = summaryText(message.detail);
+      int row = dp(55);
+      if (!detail.empty())
+        row += dp(4) + std::min(maxDetail, measureText(dc_, font, detail, textWidth));
+      listRows_.push_back({contentHeight_, contentHeight_ + row, std::move(detail)});
+      contentHeight_ += row;
+    }
+    height = std::min(height, dp(62) + std::max(dp(55), contentHeight_));
+  }
   if (!ensureBitmap(width, height)) {
     hide();
     return;
@@ -617,8 +651,6 @@ bool CardWindow::ensureBitmap(int width, int height) {
     bits_ = nullptr;
     previous_ = nullptr;
   }
-  if (!dc_) dc_ = CreateCompatibleDC(nullptr);
-  if (!dc_) return false;
   BITMAPINFO info{};
   info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
   info.bmiHeader.biWidth = width;
@@ -705,17 +737,19 @@ void CardWindow::paintList() {
   RECT close{width_ - dp(48), dp(10), width_ - dp(12), dp(43)};
   drawText(dc_, cachedFont(dp(18), FW_NORMAL), ink, L"×", close, line | DT_CENTER);
   addHit(close, Action::Close);
-  int top = dp(50), row = dp(55);
+  const int top = dp(50);
   viewportHeight_ = height_ - top - dp(12);
-  contentHeight_ = int(messages_.size()) * row;
   clampScroll();
   int saved = SaveDC(dc_);
   IntersectClipRect(dc_, dp(12), top, width_ - dp(12), top + viewportHeight_);
   if (messages_.empty())
     drawText(dc_, title, muted, L"暂无会话动态", {0, top, width_, top + viewportHeight_},
              line | DT_CENTER);
-  for (int i = scroll_ / row; i < int(messages_.size()); ++i) {
-    const int y = top + i * row - scroll_;
+  for (int i = 0; i < int(listRows_.size()); ++i) {
+    const auto& layout = listRows_[i];
+    if (layout.bottom <= scroll_) continue;
+    const int row = layout.bottom - layout.top;
+    const int y = top + layout.top - scroll_;
     if (y >= top + viewportHeight_) break;
     const auto& m = messages_[i];
     COLORREF color;
@@ -723,7 +757,7 @@ void CardWindow::paintList() {
     switch (m.status) {
       case SessionStatus::Waiting:
         color = gold;
-        status = L"等待回答";
+        status = m.approval ? L"等待审批" : L"等待回答";
         break;
       case SessionStatus::Failed:
         color = RGB(255, 115, 100);
@@ -743,10 +777,16 @@ void CardWindow::paintList() {
     fillSolidRect(dc_, {dp(14), y + dp(11), dp(17), y + row - dp(11)}, color);
     drawText(dc_, title, ink, cleanText(m.title), {dp(28), y + dp(6), width_ - dp(40), y + dp(29)},
              line);
-    drawText(dc_, label, color, status, {dp(28), y + dp(28), dp(108), y + dp(47)}, line);
+    const int metaY = y + row - dp(55);
+    if (!layout.detail.empty()) {
+      drawText(dc_, cachedFont(dp(12), FW_NORMAL), RGB(205, 214, 232), layout.detail,
+               {dp(28), y + dp(30), width_ - dp(40), metaY + dp(30) - dp(4)},
+               DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+    drawText(dc_, label, color, status, {dp(28), metaY + dp(28), dp(108), metaY + dp(47)}, line);
     wchar_t time[32]{};
     formatTime(m.sortTime(), time, 32);
-    drawText(dc_, meta, muted, time, {dp(105), y + dp(28), width_ - dp(42), y + dp(47)},
+    drawText(dc_, meta, muted, time, {dp(105), metaY + dp(28), width_ - dp(42), metaY + dp(47)},
              line | DT_RIGHT);
     drawText(dc_, title, muted, L"›", {width_ - dp(37), y, width_ - dp(19), y + row},
              line | DT_CENTER);

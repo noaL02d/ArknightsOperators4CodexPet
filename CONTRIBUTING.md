@@ -5,6 +5,7 @@
 - Windows 10/11 x64
 - MinGW-w64（g++ ≥ 13，需要 C++17；`windres` 用于嵌入清单）
 - 可选：Node.js 18+（布局编辑器 / 预览工具用 Electron；`scripts/fetch-asset.mjs` 只需要 Node）
+- 用 Node.js 22.13+ 执行 `node scripts/test-receipts.mjs` 可验证 SQLite WAL 通知、快速已读及旧回执隔离。`scripts/test-native.ps1` 在支持 `node:sqlite` 时自动执行此测试。
 
 ## 构建与验证
 
@@ -33,6 +34,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1 -Console # 
 | 模型加载、相机、裁剪、命中测试 | `native/src/spine_player.*` |
 | D3D11 / DirectComposition 呈现 | `native/src/renderer.*` |
 | 会话监视、已读判定 | `native/src/session.*` |
+| Codex 插件、钩子与原生转发器 | `native/plugin/` |
+| 本机推送与按需启动 | `native/src/hook_pipe.*` |
 | 消息窗口绘制 | `native/src/card_window.*` |
 
 ## 必须遵守的约定
@@ -76,7 +79,7 @@ git push origin "refs/tags/$tag"
 gh release create $tag $pet $editor --verify-tag --title $tag --generate-notes
 ```
 
-桌宠 ZIP 包含程序、`pet.json` 声明的干员素材和 Spine 许可证。
+桌宠 ZIP 包含独立程序、本地插件市场、安装脚本和插件。独立程序和插件各自携带 `pet.json` 声明的干员素材和 Spine 许可证。发布前用 `node scripts/test-hooks.mjs` 验证，并检查解压目录下的 `Install-CodexPlugin.cmd`。更新插件时同步检查 `native/plugin/plugin.json` 的插件版本。
 编辑器 ZIP 附带 Electron 运行时，首次打包需要联网下载，后续构建使用已校验的缓存。
 Git 保存源码和构建脚本，两个 ZIP 通过同一 GitHub Release 的 Assets 分发。
 

@@ -12,6 +12,7 @@
 #include <regex>
 #include <tuple>
 
+#include "hook_pipe.h"
 #include "image.h"
 #include "json.h"
 
@@ -20,9 +21,6 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr size_t kMaxThreads = 12;
-constexpr int64_t kIndexIntervalMs = 1500;
-constexpr int64_t kScanIntervalMs = 60000;
-constexpr int64_t kReceiptsIntervalMs = 2000;
 constexpr size_t kRolloutChunkSize = 1u << 20;
 constexpr size_t kMaxRolloutLineSize = 8u << 20;
 
@@ -97,8 +95,10 @@ bool sameRequest(const PendingRequest& a, const PendingRequest& b) {
 }
 
 bool sameMessage(const SessionMessage& a, const SessionMessage& b) {
-  return std::tie(a.threadId, a.title, a.status, a.startedAt, a.completedAt, a.unread) ==
-         std::tie(b.threadId, b.title, b.status, b.startedAt, b.completedAt, b.unread);
+  return std::tie(a.threadId, a.title, a.status, a.startedAt, a.completedAt, a.unread, a.detail,
+                  a.approval, a.turnId, a.noticeId) ==
+         std::tie(b.threadId, b.title, b.status, b.startedAt, b.completedAt, b.unread, b.detail,
+                  b.approval, b.turnId, b.noticeId);
 }
 
 bool samePlan(const PendingPlan& a, const PendingPlan& b) {
@@ -108,9 +108,96 @@ bool samePlan(const PendingPlan& a, const PendingPlan& b) {
 
 }  // namespace
 
-SessionMonitor::SessionMonitor(fs::path home) : home_(std::move(home)), startedAt_(nowUnixMs()) {}
+SessionMonitor::SessionMonitor(fs::path home, bool plugin)
+    : home_(std::move(home)), plugin_(plugin), startedAt_(nowUnixMs()), scan_(!plugin) {}
 
 SessionMonitor::~SessionMonitor() { closeReceipts(); }
+
+void SessionMonitor::Turn::clearPending() {
+  async = false;
+  answered.clear();
+  if (!pendingCallId.empty()) answeredCallId = std::move(pendingCallId);
+  pendingCallId.clear();
+  pendingTurnId.clear();
+  pendingAt = 0;
+  pendingQuestions.clear();
+  if (status == SessionStatus::Waiting) status = SessionStatus::Running;
+}
+
+bool SessionMonitor::Turn::ask(const mini::Json& item, int64_t at) {
+  const mini::Json* name = item.find("name");
+  if (!name) return false;
+  const bool isAsync = name->text == "request_user_input_async";
+  if (!isAsync && name->text != "request_user_input") return false;
+  const mini::Json* arguments = item.find("arguments");
+  if (!arguments) return false;
+  mini::Json parsed;
+  const mini::Json* rootArgs = arguments;
+  if (arguments->type == mini::Json::Type::String) {
+    if (!mini::parseJson(arguments->text, parsed)) return false;
+    rootArgs = &parsed;
+  }
+  const mini::Json* questions = rootArgs->find("questions");
+  if (!questions || questions->type != mini::Json::Type::Array || questions->items.empty()) {
+    return false;
+  }
+
+  std::vector<PendingQuestion> result;
+  for (size_t i = 0; i < questions->items.size(); ++i) {
+    const mini::Json& source = questions->items[i];
+    if (source.type != mini::Json::Type::Object) continue;
+    const mini::Json* question = source.find(isAsync ? "title" : "question");
+    if (!question || question->asText().empty()) continue;
+    PendingQuestion entry;
+    if (const mini::Json* id = source.find("id")) entry.id = id->asText(std::to_string(i));
+    if (entry.id.empty()) entry.id = std::to_string(i);
+    if (const mini::Json* header = source.find("header")) entry.header = header->asText();
+    entry.question = question->asText();
+    if (const mini::Json* other = source.find("isOther")) {
+      entry.isOther = other->asBool(true);
+    } else if (const mini::Json* other = source.find("is_other")) {
+      entry.isOther = other->asBool(true);
+    }
+    if (const mini::Json* options = source.find("options")) {
+      if (options->type == mini::Json::Type::Array) {
+        for (const mini::Json& option : options->items) {
+          if (option.type == mini::Json::Type::String) {
+            entry.options.push_back({option.text, {}});
+            continue;
+          }
+          if (option.type != mini::Json::Type::Object) continue;
+          const mini::Json* label = option.find("label");
+          if (!label || label->asText().empty()) continue;
+          PendingQuestionOption parsedOption;
+          parsedOption.label = label->asText();
+          if (const mini::Json* description = option.find("description")) {
+            parsedOption.description = description->asText();
+          }
+          entry.options.push_back(std::move(parsedOption));
+        }
+      }
+    }
+    result.push_back(std::move(entry));
+  }
+  if (result.empty()) return false;
+
+  std::string callId;
+  if (const mini::Json* id = item.find("call_id")) callId = id->asText();
+  if (callId.empty()) {
+    if (const mini::Json* id = item.find("id")) callId = id->asText();
+  }
+  if (callId.empty()) callId = "pending";
+  if (callId == answeredCallId) return false;
+  if (pendingCallId != callId) answered.clear();
+  async = isAsync;
+  pendingCallId = std::move(callId);
+  pendingTurnId.clear();
+  if (const mini::Json* turn = item.find("turn_id")) pendingTurnId = turn->asText();
+  pendingAt = at ? at : nowUnixMs();
+  pendingQuestions = std::move(result);
+  status = SessionStatus::Waiting;
+  return true;
+}
 
 void SessionMonitor::applyLine(Runtime& runtime, const std::string& line) {
   // Most rollout records are text, token counts or tool payloads. Avoid materializing them.
@@ -131,91 +218,6 @@ void SessionMonitor::applyLine(Runtime& runtime, const std::string& line) {
   auto timestamp = [&] {
     const mini::Json* ts = root.find("timestamp");
     return ts ? parseIso(ts->text) : 0;
-  };
-
-  auto clearPending = [&] {
-    runtime.async = false;
-    runtime.answered.clear();
-    runtime.pendingCallId.clear();
-    runtime.pendingTurnId.clear();
-    runtime.pendingAt = 0;
-    runtime.pendingQuestions.clear();
-    if (runtime.status == SessionStatus::Waiting) runtime.status = SessionStatus::Running;
-  };
-
-  auto parseRequest = [&](const mini::Json& item) -> bool {
-    const mini::Json* name = item.find("name");
-    if (!name) return false;
-    const bool async = name->text == "request_user_input_async";
-    if (!async && name->text != "request_user_input") return false;
-    const mini::Json* arguments = item.find("arguments");
-    if (!arguments) return false;
-    mini::Json parsed;
-    const mini::Json* rootArgs = arguments;
-    if (arguments->type == mini::Json::Type::String) {
-      if (!mini::parseJson(arguments->text, parsed)) return false;
-      rootArgs = &parsed;
-    }
-    const mini::Json* questions = rootArgs->find("questions");
-    if (!questions || questions->type != mini::Json::Type::Array || questions->items.empty()) {
-      return false;
-    }
-
-    std::vector<PendingQuestion> result;
-    for (size_t i = 0; i < questions->items.size(); ++i) {
-      const mini::Json& source = questions->items[i];
-      if (source.type != mini::Json::Type::Object) continue;
-      const mini::Json* question = source.find(async ? "title" : "question");
-      if (!question || question->asText().empty()) continue;
-      PendingQuestion entry;
-      if (const mini::Json* id = source.find("id")) entry.id = id->asText(std::to_string(i));
-      if (entry.id.empty()) entry.id = std::to_string(i);
-      if (const mini::Json* header = source.find("header")) entry.header = header->asText();
-      entry.question = question->asText();
-      if (const mini::Json* other = source.find("isOther")) {
-        entry.isOther = other->asBool(true);
-      } else if (const mini::Json* other = source.find("is_other")) {
-        entry.isOther = other->asBool(true);
-      }
-      if (const mini::Json* options = source.find("options")) {
-        if (options->type == mini::Json::Type::Array) {
-          for (const mini::Json& option : options->items) {
-            if (option.type == mini::Json::Type::String) {
-              entry.options.push_back({option.text, {}});
-              continue;
-            }
-            if (option.type != mini::Json::Type::Object) continue;
-            const mini::Json* label = option.find("label");
-            if (!label || label->asText().empty()) continue;
-            PendingQuestionOption parsedOption;
-            parsedOption.label = label->asText();
-            if (const mini::Json* description = option.find("description")) {
-              parsedOption.description = description->asText();
-            }
-            entry.options.push_back(std::move(parsedOption));
-          }
-        }
-      }
-      result.push_back(std::move(entry));
-    }
-    if (result.empty()) return false;
-
-    std::string callId;
-    if (const mini::Json* id = item.find("call_id")) callId = id->asText();
-    if (callId.empty()) {
-      if (const mini::Json* id = item.find("id")) callId = id->asText();
-    }
-    if (callId.empty()) callId = "pending";
-    if (runtime.pendingCallId != callId) runtime.answered.clear();
-    runtime.async = async;
-    runtime.pendingCallId = std::move(callId);
-    runtime.pendingTurnId.clear();
-    if (const mini::Json* turn = item.find("turn_id")) runtime.pendingTurnId = turn->asText();
-    const int64_t at = timestamp();
-    runtime.pendingAt = at ? at : nowUnixMs();
-    runtime.pendingQuestions = std::move(result);
-    runtime.status = SessionStatus::Waiting;
-    return true;
   };
 
   if (type->asText() == "response_item") {
@@ -245,9 +247,9 @@ void SessionMonitor::applyLine(Runtime& runtime, const std::string& line) {
             runtime.answered.insert(size_t(index));
         }
       }
-      if (runtime.answered.size() == runtime.pendingQuestions.size()) clearPending();
+      if (runtime.answered.size() == runtime.pendingQuestions.size()) runtime.clearPending();
     } else if (itemTypeName == "function_call" || itemTypeName == "custom_tool_call") {
-      parseRequest(*payload);
+      runtime.ask(*payload, timestamp());
     } else if (itemTypeName == "function_call_output" ||
                itemTypeName == "custom_tool_call_output") {
       const mini::Json* id = payload->find("call_id");
@@ -259,7 +261,7 @@ void SessionMonitor::applyLine(Runtime& runtime, const std::string& line) {
         if (output->find("accepted") && output->find("accepted")->asBool()) return;
       }
       if (id && !runtime.pendingCallId.empty() && id->asText() == runtime.pendingCallId) {
-        clearPending();
+        runtime.clearPending();
       }
     }
     return;
@@ -270,26 +272,25 @@ void SessionMonitor::applyLine(Runtime& runtime, const std::string& line) {
   if (!eventType) return;
   const std::string& name = eventType->text;
   if (name == "task_started") {
-    clearPending();
-    runtime.planId.clear();
-    runtime.planText.clear();
+    static_cast<Turn&>(runtime) = Turn{};
+    if (auto turn = payload->find("turn_id")) runtime.turnId = turn->asText();
     runtime.status = SessionStatus::Running;
-    runtime.sawUnread = false;
     runtime.startedAt = timestamp();
     runtime.completedAt = 0;
   } else if (name == "task_complete") {
-    clearPending();
+    runtime.clearPending();
+    if (auto turn = payload->find("turn_id")) runtime.turnId = turn->asText(runtime.turnId);
     runtime.status = SessionStatus::Done;
     runtime.completedAt = timestamp();
     if (!runtime.startedAt) runtime.startedAt = runtime.completedAt;
   } else if (name == "turn_aborted") {
-    clearPending();
+    runtime.clearPending();
     runtime.planId.clear();
     runtime.planText.clear();
     runtime.status = SessionStatus::Aborted;
     runtime.completedAt = timestamp();
   } else if (name == "error") {
-    clearPending();
+    runtime.clearPending();
     runtime.planId.clear();
     runtime.planText.clear();
     runtime.status = SessionStatus::Failed;
@@ -310,7 +311,7 @@ void SessionMonitor::applyLine(Runtime& runtime, const std::string& line) {
     }
     if (itemTypeName == "functioncall" || itemTypeName == "customtoolcall" ||
         itemTypeName == "function_call" || itemTypeName == "custom_tool_call") {
-      parseRequest(*item);
+      runtime.ask(*item, timestamp());
     }
   }
 }
@@ -380,9 +381,31 @@ static std::string rolloutId(const fs::path& path) {
   return ++it == end ? id : std::string{};
 }
 
+uint32_t SessionMonitor::receiptWaitMs() const {
+  if (!receiptDue_) return INFINITE;
+  const auto now = GetTickCount64();
+  return now < receiptDue_ ? static_cast<uint32_t>(receiptDue_ - now) : 0;
+}
+
 void SessionMonitor::changed(const fs::path& relative) {
+  // The root watch also catches creation of sessions/ after Codex starts up.
+  if (relative == L"session_index.jsonl") {
+    indexDirty_ = true;
+    return;
+  }
+  if (relative == L"state_5.sqlite" || relative == L"state_5.sqlite-wal" ||
+      relative == L"state_5.sqlite-journal") {
+    // Windows can signal a WAL write before SQLite publishes the commit. Coalesce
+    // the burst into one delayed read, independent of hooks and rollout updates.
+    if (!receiptDue_) receiptDue_ = GetTickCount64() + 60;
+    return;
+  }
+  if (relative == L"sessions") {
+    rescan();
+    return;
+  }
   auto id = rolloutId(relative);
-  if (id.empty()) return;
+  if (id.empty() || (plugin_ && !pushed_.count(id))) return;
   auto path = home_ / L"sessions" / relative;
   std::error_code ec;
   if (!fs::is_regular_file(path, ec)) {
@@ -393,59 +416,38 @@ void SessionMonitor::changed(const fs::path& relative) {
   if (activeIds_.insert(id).second || !rolloutById_.count(id) || rolloutById_.at(id) != path) {
     rolloutById_[id] = path;
     indexDirty_ = true;
-    nextIndexAt_ = 0;
   }
 }
 
-bool SessionMonitor::scanRollouts(int64_t nowMs) {
-  if (nowMs < nextScanAt_) return false;
-  nextScanAt_ = nowMs + kScanIntervalMs;
+void SessionMonitor::scanRollouts() {
   std::map<std::string, fs::path> found;
   const fs::path root = home_ / L"sessions";
   std::error_code error;
-  bool changed = false;
   for (fs::recursive_directory_iterator
            it(root, fs::directory_options::skip_permission_denied, error),
        end;
        !error && it != end; it.increment(error)) {
     auto id = rolloutId(it->path());
-    if (id.empty()) continue;
+    if (id.empty() || (plugin_ && !pushed_.count(id))) continue;
     std::error_code ec;
     auto stamp = it->last_write_time(ec);
     if (ec) continue;
     const auto previous = updated_.find(id);
     if ((previous != updated_.end() && previous->second != stamp) ||
         stamp > fs::file_time_type::clock::now() - std::chrono::hours(24)) {
-      changed |= activeIds_.insert(id).second;
+      activeIds_.insert(id);
     }
     updated_[id] = stamp;
     found.emplace(id, it->path());
   }
-  if (error || (!changed && found == rolloutById_)) return false;
-  rolloutById_ = std::move(found);
-  return true;
+  if (!error) rolloutById_ = std::move(found);
 }
 
-void SessionMonitor::refreshIndex(int64_t nowMs, bool rolloutsChanged) {
-  if (rolloutsChanged) indexDirty_ = true;
-  if (!rolloutsChanged && !indexDirty_ && nowMs < nextIndexAt_) return;
-  nextIndexAt_ = nowMs + kIndexIntervalMs;
+void SessionMonitor::refreshIndex() {
   const fs::path path = home_ / L"session_index.jsonl";
   std::error_code error;
-  const auto size = fs::file_size(path, error);
-  if (error) {
-    if (!fs::exists(path, error) && !error) {
-      recent_.clear();
-      for (const auto& id : activeIds_)
-        if (rolloutById_.count(id)) recent_.emplace_back(id, id.substr(0, 8));
-      indexDirty_ = false;
-    }
-    return;
-  }
-  const auto writeTime = fs::last_write_time(path, error);
-  if (error || (!indexDirty_ && size == indexSize_ && writeTime == indexWriteTime_)) return;
   std::string text;
-  if (!readFileText(path.native(), text)) return;
+  if (fs::exists(path, error) && !readFileText(path.native(), text)) return;
   std::map<std::string, std::pair<std::string, int64_t>> byId;
   size_t start = 0;
   while (start < text.size()) {
@@ -462,7 +464,7 @@ void SessionMonitor::refreshIndex(int64_t nowMs, bool rolloutsChanged) {
     const mini::Json* updated = entry.find("updated_at");
     int64_t when = updated ? parseIso(updated->asText()) : 0;
     std::string idText = lowerAscii(id->text);
-    if (!rolloutById_.count(idText)) continue;
+    if (!rolloutById_.count(idText) && !pushed_.count(idText)) continue;
     auto existing = byId.find(idText);
     if (existing == byId.end() || existing->second.second <= when) {
       byId[idText] = {name ? name->asText(idText) : idText, when};
@@ -481,25 +483,23 @@ void SessionMonitor::refreshIndex(int64_t nowMs, bool rolloutsChanged) {
                     });
   recent.resize(limit);
   for (const auto& id : activeIds_) {
-    if (!rolloutById_.count(id) ||
+    if ((!rolloutById_.count(id) && !pushed_.count(id)) ||
         std::any_of(recent.begin(), recent.end(), [&](auto& item) { return item.first == id; }))
       continue;
     recent.emplace_back(id, byId.count(id) ? byId.at(id).first : id.substr(0, 8));
   }
-  if (recent != recent_) nextReceiptsAt_ = 0;
+  if (recent != recent_) receiptsDirty_ = true;
   recent_ = std::move(recent);
-  indexSize_ = size;
-  indexWriteTime_ = writeTime;
   indexDirty_ = false;
 }
 
-bool SessionMonitor::tick(int64_t nowMs) {
-  const bool rolloutsChanged = scanRollouts(nowMs);
-  refreshIndex(nowMs, rolloutsChanged);
+bool SessionMonitor::readChanges() {
+  const bool checkAll = scan_;
+  if (scan_) scanRollouts();
+  scan_ = false;
+  if (indexDirty_) refreshIndex();
   std::map<std::string, Runtime> active;
   bool catchingUp = false;
-  const bool checkAll = rolloutsChanged || nowMs >= nextTailCheck_;
-  if (checkAll) nextTailCheck_ = nowMs + 2000;
   for (const auto& entry : recent_) {
     const auto& id = entry.first;
     const auto path = rolloutById_.find(id);
@@ -517,37 +517,52 @@ bool SessionMonitor::tick(int64_t nowMs) {
   }
   dirtyIds_.clear();
   runtimes_.swap(active);
-  refreshReceipts(nowMs);
+  if (receiptWaitMs() == 0) {
+    receiptDue_ = 0;
+    receiptsDirty_ = true;
+  }
+  if (receiptsDirty_) refreshReceipts();
   rebuild();
   return catchingUp;
 }
 
-void SessionMonitor::refreshReceipts(int64_t nowMs) {
-  if (recent_.empty() || nowMs < nextReceiptsAt_) return;
-  nextReceiptsAt_ = nowMs + kReceiptsIntervalMs;
+void SessionMonitor::refreshReceipts() {
+  receiptsDirty_ = false;
+  if (recent_.empty()) return;
   if (!db_) {
     const std::string path = narrow((home_ / L"state_5.sqlite").native());
-    if (sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK ||
-        sqlite3_prepare_v2(db_,
-                           "select first_unread_turn from thread_read_receipts where thread_id = ?",
-                           -1, &statement_, nullptr) != SQLITE_OK) {
+    if (sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+      closeReceipts();
+      return;
+    }
+    // Older Codex databases lack last_published_turn.
+    const char* query =
+        "SELECT first_unread_turn, last_published_turn FROM thread_read_receipts WHERE thread_id=?";
+    const char* legacy = "SELECT first_unread_turn, NULL FROM thread_read_receipts WHERE thread_id=?";
+    if (sqlite3_prepare_v2(db_, query, -1, &statement_, nullptr) != SQLITE_OK &&
+        sqlite3_prepare_v2(db_, legacy, -1, &statement_, nullptr) != SQLITE_OK) {
       closeReceipts();
       return;
     }
   }
-  std::map<std::string, bool> unread;
+  std::map<std::string, Receipt> receipts;
   for (const auto& entry : recent_) {
     const auto& id = entry.first;
     const int bound = sqlite3_bind_text(statement_, 1, id.c_str(), -1, SQLITE_TRANSIENT);
     const int rc = bound == SQLITE_OK ? sqlite3_step(statement_) : bound;
-    if (rc == SQLITE_ROW) unread[id] = sqlite3_column_type(statement_, 0) != SQLITE_NULL;
+    if (rc == SQLITE_ROW) {
+      auto& receipt = receipts[id];
+      receipt.unread = sqlite3_column_type(statement_, 0) != SQLITE_NULL;
+      if (const auto* turn = sqlite3_column_text(statement_, 1))
+        receipt.publishedTurn = reinterpret_cast<const char*>(turn);
+    }
     sqlite3_reset(statement_);
     if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
       closeReceipts();
       return;
     }
   }
-  unread_ = std::move(unread);
+  receipts_ = std::move(receipts);
 }
 
 void SessionMonitor::closeReceipts() {
@@ -557,33 +572,178 @@ void SessionMonitor::closeReceipts() {
   db_ = nullptr;
 }
 
+void SessionMonitor::receive(const std::string& message) {
+  mini::Json data;
+  if (!mini::parseJson(message, data)) return;
+  auto field = [&](const char* key) {
+    const auto* value = data.find(key);
+    return value ? value->asText() : std::string{};
+  };
+  const auto id = lowerAscii(field("session_id"));
+  const auto event = field("event");
+  if (event == "ReadStateChanged") {
+    // A read notification has no completed-turn ID. Reconcile against the
+    // committed receipt, even if the notification was delayed or reordered.
+    receiptsDirty_ = true;
+    return;
+  }
+  const auto turn = field("turn_id");
+  if (!std::regex_match(id, kUuid)) return;
+  auto it = pushed_.find(id);
+  if (event == "SessionEnd") {
+    if (it == pushed_.end()) return;
+    auto& p = it->second;
+    p.clearPending();
+    p.ended = true;
+    p.status = SessionStatus::Aborted;
+    p.detail.clear();
+    p.planText.clear();
+    rebuild();
+    return;
+  }
+  if (turn.empty() || turn.size() > 128) return;
+  const bool start = event == "UserPromptSubmit";
+  const bool tool = event == "PreToolUse" || event == "PostToolUse";
+  const bool approval = event == "PermissionRequest";
+  const bool resume = event == "PreModelRequest";
+  if (!start && !tool && !approval && !resume && event != "Stop" && event != "Interrupt") return;
+  const auto call = field("call_id");
+  if (tool && (call.empty() || call.size() > 256)) return;
+  if (resume && (it == pushed_.end() || !it->second.approval)) return;
+
+  // Background hooks may finish out of order. Only a prompt can replace a live turn.
+  const auto now = nowUnixMs();
+  auto& p = pushed_[id];
+  if (p.turnId != turn) {
+    if ((!p.turnId.empty() && !start) || p.previousTurns.count(turn)) return;
+    auto previous = std::move(p.previousTurns);
+    if (!p.turnId.empty()) previous.insert(p.turnId);
+    p = Pushed{};
+    p.previousTurns = std::move(previous);
+    p.turnId = turn;
+    p.status = SessionStatus::Running;
+    p.startedAt = now;
+    const auto project = field("project");
+    p.title = (project.empty() ? "" : project + " · ") + id.substr(0, 8);
+    activeIds_.insert(id);
+    indexDirty_ = receiptsDirty_ = true;
+  } else if (start || p.ended || p.status == SessionStatus::Aborted ||
+             p.status == SessionStatus::Done || p.status == SessionStatus::Failed) {
+    return;
+  }
+  if (event == "Stop" || event == "Interrupt") {
+    if (event == "Stop") receiptsDirty_ = true;
+    p.clearPending();
+    p.approval = false;
+    p.noticeId.clear();
+    p.status = event == "Stop" ? SessionStatus::Done : SessionStatus::Aborted;
+    p.completedAt = now;
+    p.detail = field("detail");
+    if (p.planId.empty()) {
+      p.planText = field("plan");
+      if (!p.planText.empty()) p.planId = turn;
+    }
+  } else if (approval) {
+    if (p.approval && p.detail == field("detail")) return;
+    p.approval = true;
+    p.detail = field("detail");
+    p.noticeId = "approval:" + turn + ":" + std::to_string(now);
+  } else if (resume) {
+    p.approval = false;
+    p.noticeId.clear();
+    p.detail.clear();
+  } else if (event == "PostToolUse") {
+    p.closedCalls.insert(call);
+    if (call == p.pendingCallId) p.clearPending();
+  } else if (tool && !p.closedCalls.count(call) && call != p.pendingCallId) {
+    if (field("name") == "send_message_to_user_async") {
+      p.detail = field("detail");
+      if (!p.detail.empty()) p.noticeId = call;
+    } else {
+      p.ask(data, now);
+    }
+  }
+  rebuild();
+}
+
 void SessionMonitor::rebuild() {
   SessionView next;
   auto& list = next.visible;
   auto& pending = next.pending;
   auto& plans = next.plans;
-  for (const auto& entry : recent_) {
-    auto runtime = runtimes_.find(entry.first);
-    if (runtime == runtimes_.end()) continue;
-    auto& rt = runtime->second;
-    if (!rt.caughtUp || rt.status == SessionStatus::Idle || rt.status == SessionStatus::Aborted)
+  // A hook can precede creation of the transcript and index, or run without either.
+  std::map<std::string, std::string> titles(recent_.begin(), recent_.end());
+  for (const auto& [id, p] : pushed_) {
+    if (!p.ended) next.hookActive = true;
+    auto& title = titles[id];
+    if (title.empty() || title == id.substr(0, 8)) title = p.title;
+  }
+  for (const auto& entry : titles) {
+    const auto file = runtimes_.find(entry.first);
+    auto push = pushed_.find(entry.first);
+    Turn* disk = file != runtimes_.end() && file->second.caughtUp ? &file->second : nullptr;
+    Pushed* liveTurn = push == pushed_.end() ? nullptr : &push->second;
+    Turn* selected = liveTurn ? liveTurn : disk;
+    if (disk && liveTurn) {
+      auto& p = *liveTurn;
+      const bool same = disk->turnId.empty() ? disk->startedAt >= p.startedAt
+                                             : disk->turnId == p.turnId;
+      if (!same && disk->startedAt > p.startedAt) {
+        selected = disk;
+        liveTurn = nullptr;
+      } else if (same && p.status != SessionStatus::Aborted) {
+        // Rollouts carry the authoritative plan, asynchronous replies and failures.
+        p.receiptSeen |= disk->receiptSeen;
+        if (!disk->planId.empty() && p.planId.empty()) {
+          p.planId = disk->planId;
+          p.planText = disk->planText;
+        }
+        if (!p.pendingCallId.empty() && disk->answeredCallId == p.pendingCallId) {
+          p.closedCalls.insert(p.pendingCallId);
+          p.clearPending();
+        }
+        if (disk->status == SessionStatus::Failed || disk->status == SessionStatus::Aborted ||
+            (disk->status == SessionStatus::Done && p.status != SessionStatus::Done)) {
+          selected = disk;
+          liveTurn = nullptr;
+        } else if (p.status == SessionStatus::Running && disk->status == SessionStatus::Waiting &&
+                   !p.closedCalls.count(disk->pendingCallId)) {
+          selected = disk;
+        }
+      }
+    }
+    if (!selected || selected->status == SessionStatus::Idle ||
+        selected->status == SessionStatus::Aborted)
       continue;
-    bool unread = false;
-    auto receipt = unread_.find(entry.first);
-    if (receipt != unread_.end()) unread = receipt->second;
+    auto& rt = *selected;
+    const auto receipt = receipts_.find(entry.first);
+    const bool unread = receipt != receipts_.end() && receipt->second.unread;
     SessionMessage message;
     message.threadId = entry.first;
     message.title = entry.second.empty() ? entry.first.substr(0, 8) : entry.second;
     message.status = rt.status;
+    message.turnId = rt.turnId;
+    if (liveTurn) {
+      message.detail = liveTurn->detail;
+      message.noticeId = liveTurn->noticeId;
+      message.approval = liveTurn->approval;
+      if (message.approval) message.status = SessionStatus::Waiting;
+    }
     message.startedAt = rt.startedAt;
     message.completedAt = rt.completedAt;
     message.unread = unread;
     bool isRunning = rt.status == SessionStatus::Running;
     bool isWaiting = rt.status == SessionStatus::Waiting;
     const bool live = rt.completedAt >= startedAt_ && startedAt_ > 0;
-    if (rt.status == SessionStatus::Done && unread) rt.sawUnread = true;
+    if (rt.status == SessionStatus::Done && receipt != receipts_.end()) {
+      // A fast read can skip the unread snapshot entirely. A read receipt for a
+      // previous turn must never dismiss the completion we just received.
+      const auto& published = receipt->second.publishedTurn;
+      const bool legacy = published.empty() || rt.turnId.empty();
+      if (legacy ? unread : published == rt.turnId) rt.receiptSeen = true;
+    }
     const bool isUnreadDone =
-        rt.status == SessionStatus::Done && (unread || (live && !rt.sawUnread));
+        rt.status == SessionStatus::Done && (unread || (live && !rt.receiptSeen));
     const bool failed = rt.status == SessionStatus::Failed && live;
     if (isUnreadDone && !rt.planId.empty()) {
       plans.push_back(
@@ -620,7 +780,8 @@ void SessionMonitor::rebuild() {
     return a.completedAt > b.completedAt;
   });
 
-  if (std::equal(list.begin(), list.end(), view_.visible.begin(), view_.visible.end(),
+  if (next.hookActive == view_.hookActive &&
+      std::equal(list.begin(), list.end(), view_.visible.begin(), view_.visible.end(),
                  sameMessage) &&
       std::equal(pending.begin(), pending.end(), view_.pending.begin(), view_.pending.end(),
                  sameRequest) &&
@@ -629,6 +790,7 @@ void SessionMonitor::rebuild() {
   }
   next.hasWaiting = !pending.empty() || !plans.empty();
   for (const SessionMessage& message : list) {
+    if (message.approval) next.hasWaiting = true;
     if (message.status != SessionStatus::Running && next.attentionCount < 99) ++next.attentionCount;
     if (message.status == SessionStatus::Failed) next.hasFailed = true;
     if (message.status == SessionStatus::Running) next.hasRunning = true;
@@ -638,72 +800,142 @@ void SessionMonitor::rebuild() {
   ++revision_;
 }
 
+namespace {
+
+// Re-arm before touching the filesystem. On overflow we recover from a fresh snapshot.
+class DirectoryChanges {
+ public:
+  DirectoryChanges() { op_.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
+  ~DirectoryChanges() {
+    if (active_) {
+      CancelIoEx(dir_, &op_);
+      DWORD bytes;
+      GetOverlappedResult(dir_, &op_, &bytes, TRUE);
+    }
+    if (dir_ != INVALID_HANDLE_VALUE) CloseHandle(dir_);
+    if (op_.hEvent) CloseHandle(op_.hEvent);
+  }
+
+  HANDLE event() const { return active_ ? op_.hEvent : nullptr; }
+
+  void open(const fs::path& path, bool recursive) {
+    if (active_ || !op_.hEvent) return;
+    if (dir_ != INVALID_HANDLE_VALUE) CloseHandle(dir_);
+    recursive_ = recursive;
+    dir_ = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+    if (dir_ != INVALID_HANDLE_VALUE) arm();
+  }
+
+  bool drain(SessionMonitor& monitor) {
+    DWORD bytes = 0;
+    active_ = false;
+    if (!GetOverlappedResult(dir_, &op_, &bytes, FALSE)) {
+      monitor.rescan();
+      return true;
+    }
+    std::set<std::wstring> paths;
+    for (DWORD offset = 0; offset < bytes;) {
+      auto* item = reinterpret_cast<FILE_NOTIFY_INFORMATION*>(buffer_ + offset);
+      std::wstring name(item->FileName, item->FileNameLength / sizeof(wchar_t));
+      if (recursive_ || name == L"session_index.jsonl" || name == L"state_5.sqlite" ||
+          name == L"state_5.sqlite-wal" || name == L"state_5.sqlite-journal" ||
+          (name == L"sessions" && item->Action != FILE_ACTION_MODIFIED))
+        paths.insert(std::move(name));
+      if (!item->NextEntryOffset) break;
+      offset += item->NextEntryOffset;
+    }
+    arm();
+    if (!bytes) monitor.rescan();
+    for (const auto& path : paths) monitor.changed(path);
+    return !bytes || !paths.empty();
+  }
+
+ private:
+  void arm() {
+    ResetEvent(op_.hEvent);
+    const DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE |
+                         FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_DIR_NAME;
+    active_ = ReadDirectoryChangesW(dir_, buffer_, sizeof(buffer_), recursive_, filter,
+                                    nullptr, &op_, nullptr);
+  }
+  HANDLE dir_ = INVALID_HANDLE_VALUE;
+  OVERLAPPED op_{};
+  alignas(DWORD) unsigned char buffer_[32768];
+  bool recursive_ = false, active_ = false;
+};
+
+}  // namespace
+
 SessionWatcher::~SessionWatcher() { stop(); }
 
-void SessionWatcher::start(std::function<void()> notify) {
+void SessionWatcher::start(std::function<void()> notify, SessionMode mode,
+                           std::function<void()> onReady) {
   stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (!stopEvent_) return;
-  worker_ = std::thread([this, notify = std::move(notify)] {
+  worker_ = std::thread([this, mode, notify = std::move(notify), onReady = std::move(onReady)] {
+    HANDLE incoming = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!incoming) return;
+    std::mutex queueMutex;
+    std::vector<std::string> queue;
+    std::thread listener([&] {
+      hookpipe::listen(stopEvent_, [&](const std::string& data) {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        if (queue.size() < 128) queue.push_back(data);
+        SetEvent(incoming);
+      }, onReady);
+    });
     const auto home = codexHomePath();
-    SessionMonitor monitor(home);
+    SessionMonitor monitor(home, mode == SessionMode::Plugin);
+    DirectoryChanges root, sessions;
     uint64_t revision = 0;
-    HANDLE dir =
-        CreateFileW((home / L"sessions").c_str(), FILE_LIST_DIRECTORY,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
-    OVERLAPPED op{};
-    op.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    HANDLE waiters[] = {stopEvent_, op.hEvent};
-    alignas(DWORD) unsigned char buffer[32768];
-    auto startRead = [&] {
-      if (dir == INVALID_HANDLE_VALUE || !op.hEvent) return false;
-      ResetEvent(op.hEvent);
-      return !!ReadDirectoryChangesW(
-          dir, buffer, sizeof(buffer), TRUE,
-          FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
-          nullptr, &op, nullptr);
+    auto publish = [&] {
+      if (monitor.revision() == revision) return;
+      revision = monitor.revision();
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        latest_ = monitor.view();
+      }
+      notify();
     };
-    bool reading = startRead();
+    bool readFiles = mode == SessionMode::Desktop;
     while (true) {
-      bool catchingUp = monitor.tick(GetTickCount64());
-      if (monitor.revision() != revision) {
-        revision = monitor.revision();
-        {
-          std::lock_guard<std::mutex> lock(mutex_);
-          latest_ = monitor.view();
-        }
-        notify();
+      if (readFiles) {
+        root.open(home, false);
+        sessions.open(home / L"sessions", true);
+        readFiles = monitor.readChanges();
+        publish();
       }
-      DWORD result = WaitForMultipleObjects(reading ? 2 : 1, waiters, FALSE,
-                                            catchingUp ? 50
-                                            : reading  ? 2000
-                                                       : 1000);
+      HANDLE waiters[] = {stopEvent_, incoming, nullptr, nullptr};
+      DWORD count = 2;
+      if (root.event()) waiters[count++] = root.event();
+      if (sessions.event()) waiters[count++] = sessions.event();
+      // Block indefinitely while idle. Only a pending database write or backlog wakes us.
+      const DWORD wait = readFiles ? 0 : monitor.receiptWaitMs();
+      const DWORD result = WaitForMultipleObjects(count, waiters, FALSE, wait);
+      if (result == WAIT_TIMEOUT) {
+        readFiles = true;
+        continue;
+      }
       if (result == WAIT_OBJECT_0 || result == WAIT_FAILED) break;
-      if (result == WAIT_OBJECT_0 + 1) {
-        DWORD bytes = 0;
-        if (!GetOverlappedResult(dir, &op, &bytes, FALSE) || !bytes)
-          monitor.rescan();
-        else
-          for (DWORD offset = 0; offset < bytes;) {
-            auto* item = reinterpret_cast<FILE_NOTIFY_INFORMATION*>(buffer + offset);
-            monitor.changed(std::wstring(item->FileName, item->FileNameLength / sizeof(wchar_t)));
-            if (!item->NextEntryOffset) break;
-            offset += item->NextEntryOffset;
-          }
-        reading = startRead();
-        if (WaitForSingleObject(stopEvent_, 65) == WAIT_OBJECT_0) break;
-      } else if (!reading)
-        monitor.rescan();
-    }
-    if (dir != INVALID_HANDLE_VALUE) {
-      if (reading) {
-        CancelIoEx(dir, &op);
-        DWORD n;
-        GetOverlappedResult(dir, &op, &n, TRUE);
+      const HANDLE event = waiters[result - WAIT_OBJECT_0];
+      if (event == incoming) {
+        std::vector<std::string> messages;
+        {
+          std::lock_guard<std::mutex> lock(queueMutex);
+          messages.swap(queue);
+        }
+        for (auto& message : messages) monitor.receive(message);
+        publish();  // No filesystem operation on the path to the first UI update.
+        readFiles = mode != SessionMode::HooksOnly;
+      } else {
+        readFiles |= (event == root.event() ? root : sessions).drain(monitor);
       }
-      CloseHandle(dir);
     }
-    if (op.hEvent) CloseHandle(op.hEvent);
+    SetEvent(stopEvent_);
+    listener.join();
+    CloseHandle(incoming);
   });
 }
 
@@ -804,9 +1036,9 @@ bool SessionMonitor::runQuestionSelfTest(std::string* error) {
   if (synthetic.view().visible.size() != 3 || synthetic.view().pending.size() != 2 ||
       !synthetic.view().hasUnread)
     return fail("concurrent live events");
-  synthetic.unread_["c"] = true;
+  synthetic.receipts_["c"].unread = true;
   synthetic.rebuild();
-  synthetic.unread_["c"] = false;
+  synthetic.receipts_["c"].unread = false;
   synthetic.rebuild();
   if (synthetic.view().hasUnread) return fail("receipt did not clear completion");
   completed.status = SessionStatus::Failed;
@@ -825,5 +1057,51 @@ bool SessionMonitor::runQuestionSelfTest(std::string* error) {
   if (!planRuntime.planId.empty() || !planRuntime.planText.empty()) {
     return fail("plan not cleared on next turn");
   }
+
+  SessionMonitor plugin(fs::path{}, true);
+  const std::string id = "12345678-1111-2222-3333-123456789abc";
+  auto push = [&](const std::string& fields) {
+    plugin.receive("{\"session_id\":\"" + id + "\",\"turn_id\":\"turn\"," + fields + "}");
+  };
+  push(R"("event":"UserPromptSubmit","project":"项目")");
+  if (!plugin.view().hasRunning || plugin.view().visible.front().title != "项目 · 12345678")
+    return fail("push before index");
+  push(R"("event":"PreToolUse","name":"request_user_input_async","call_id":"async1","arguments":{"questions":[{"title":"继续吗？","options":["是","否"]}]})");
+  if (plugin.view().pending.size() != 1 ||
+      plugin.view().pending.front().questions.front().question != "继续吗？")
+    return fail("pushed question");
+  // A backlog for the previous turn must not replace a live question.
+  auto& file = plugin.runtimes_[id];
+  file.caughtUp = true;
+  file.turnId = "old";
+  file.status = SessionStatus::Done;
+  plugin.rebuild();
+  if (!plugin.view().hasWaiting) return fail("old rollout replaced live turn");
+  file = async;  // The fixture above already received the matching asynchronous reply.
+  file.caughtUp = true;
+  file.turnId = "turn";
+  plugin.rebuild();
+  if (!plugin.view().hasRunning || plugin.view().hasWaiting) return fail("async reconciliation");
+  push(R"("event":"Stop","detail":"已经完成")");
+  if (!plugin.view().hasUnread || plugin.view().visible.front().detail != "已经完成")
+    return fail("pushed completion");
+  const auto revision = plugin.revision();
+  file.status = SessionStatus::Done;
+  file.completedAt = nowUnixMs() + 200;
+  plugin.rebuild();
+  if (plugin.revision() != revision) return fail("late rollout duplicated completion");
+  file.planId = "plan";
+  file.planText = "方案";
+  plugin.rebuild();
+  if (plugin.view().plans.size() != 1) return fail("late plan");
+  plugin.receipts_[id] = {true, "old"};
+  plugin.rebuild();
+  plugin.receipts_[id] = {false, "old"};
+  plugin.rebuild();
+  if (!plugin.view().hasUnread) return fail("old receipt dismissed new completion");
+  plugin.receipts_[id] = {false, "turn"};
+  plugin.rebuild();
+  if (!plugin.view().visible.empty() || !plugin.view().plans.empty())
+    return fail("immediate read after pushed completion");
   return true;
 }

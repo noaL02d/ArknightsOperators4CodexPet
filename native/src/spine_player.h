@@ -46,6 +46,10 @@ class SpinePlayer {
     float y = 0.0f;
   };
 
+  struct Markers {
+    Anchor dot, card;
+  };
+
   struct Model {
     spine::SkeletonData* data = nullptr;
     std::unique_ptr<spine::TextureLoader> loader;
@@ -53,7 +57,7 @@ class SpinePlayer {
     Texture2D* texture = nullptr;
     std::map<std::string, Anchor> offsets;
     std::vector<int> body;
-    std::vector<unsigned char> markers;
+    std::map<std::string, Markers> markers;
   };
 
   struct Listener : spine::AnimationStateListenerObject {
@@ -68,7 +72,7 @@ class SpinePlayer {
   void advance();
   void onComplete(spine::AnimationState* state, spine::TrackEntry* entry);
   void updatePlacement(bool snap);
-  void updateMarkers(float left, float right, float top, float earTop);
+  void updateMarkers();
 
   const OperatorManifest* manifest_ = nullptr;
   Model models_[2];
@@ -88,12 +92,9 @@ class SpinePlayer {
   Anchor transitionOffset_;
   float transitionElapsed_ = 0.0f;
   Anchor dot_, card_, startOffset_, bodyOffset_, desiredOffset_;
-  float markerDelta_ = 0;
   float dpi_ = 1;
-  bool positioned_ = false;
   bool placementDirty_ = true;
   spine::Bone* root_ = nullptr;
-  LayoutState override_;
   spine::Bone* hip_ = nullptr;
   int facing_ = 1;
   bool ready_ = false;

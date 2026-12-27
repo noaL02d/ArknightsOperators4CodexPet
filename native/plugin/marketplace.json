@@ -1,0 +1,12 @@
+{
+  "name": "arknights-local",
+  "interface": { "displayName": "Arknights Pet" },
+  "plugins": [
+    {
+      "name": "arknights-pet",
+      "source": { "source": "local", "path": "./plugins/arknights-pet" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

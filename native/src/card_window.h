@@ -67,6 +67,11 @@ class CardWindow {
     Action action = Action::Row;
     int index = -1;
   };
+  struct ListRow {
+    int top;
+    int bottom;
+    std::wstring detail;
+  };
 
   static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
   static LRESULT CALLBACK replyProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -121,6 +126,7 @@ class CardWindow {
   int contentHeight_ = 0;
   int viewportHeight_ = 0;
   std::vector<SessionMessage> messages_;
+  std::vector<ListRow> listRows_;
   std::vector<PendingRequest> pending_;
   PendingPlan plan_;
   bool planMode_ = false;

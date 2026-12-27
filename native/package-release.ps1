@@ -122,9 +122,19 @@ New-Item -ItemType Directory -Force -Path $release | Out-Null
 Write-ReleaseZip "ArknightsPet$suffix" {
   param($zip)
   Add-ZipFile $zip $Executable 'ArknightsPet.exe'
+  foreach ($file in @('Install-CodexPlugin.cmd', '.agents/plugins/marketplace.json',
+                       'plugins/arknights-pet/.codex-plugin/plugin.json',
+                       'plugins/arknights-pet/hooks/hooks.json',
+                       'plugins/arknights-pet/Watch-CodexReadState.ps1',
+                       'plugins/arknights-pet/ArknightsPetHook.exe')) {
+    Add-ZipFile $zip (Join-Path (Split-Path $Executable -Parent) $file) $file
+  }
   Add-ZipFile $zip (Join-Path $root $license) 'SPINE-RUNTIMES-LICENSE.txt'
+  Add-ZipFile $zip $Executable 'plugins/arknights-pet/ArknightsPet.exe'
+  Add-ZipFile $zip (Join-Path $root $license) 'plugins/arknights-pet/SPINE-RUNTIMES-LICENSE.txt'
   foreach ($file in $runtimeFilesByPath.GetEnumerator()) {
     Add-ZipFile $zip $file.Value $file.Key
+    Add-ZipFile $zip $file.Value "plugins/arknights-pet/$($file.Key)"
   }
 }
 

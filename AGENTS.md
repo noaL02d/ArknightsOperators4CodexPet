@@ -23,7 +23,9 @@ native\build\ArknightsPet.exe --selftest
 - `native/src/spine_player.{h,cpp}`：模型加载、相机、播放、裁剪、命中测试、头部/耳尖基准线
 - `native/src/pet_state.h`：形态与技能状态机（纯逻辑，`--selftest` 可打印）
 - `native/src/renderer.{h,cpp}`：D3D11 设备、批处理、DirectComposition 交换链、PNG 导出
-- `native/src/session.{h,cpp}`：`~/.codex/sessions` 增量 tail + `state_5.sqlite` 回执
+- `native/plugin/`：本地 Codex 插件清单、Hooks 定义、转发器和安装脚本
+- `native/src/hook_pipe.{h,cpp}`：同用户命名管道与按需启动
+- `native/src/session.{h,cpp}`：合并插件推送、rollout 变更和只读 SQLite 回执
 - `native/src/card_window.{h,cpp}`：消息窗口（GDI 画到 DIB + UpdateLayeredWindow）
 - `native/src/codex_ui.{h,cpp}`：计划询问的 Windows UI Automation 提交桥
 - `tools/layout-editor/`：Electron 布局编辑器（官方 JS 运行时），导出 `layout.json`
@@ -43,6 +45,7 @@ native\build\ArknightsPet.exe --selftest
 
 - 视觉改动：`--snapshot` 出图后用看图工具对比 `native/screenshots/` 或官方预览
 - 状态机改动：`--selftest` 对照 README 操作表
+- 插件改动：`node scripts/test-hooks.mjs` 在独立管道、临时目录里验证，`--selftest-questions` 检查与文件事件的合并
 - 模型异常：`--dump <状态>` 看槽位/附件/包围盒
 - 布局改动：跑 `tools/layout-editor/start.cmd`，导出 `layout.json` 后重启宠物验证
 

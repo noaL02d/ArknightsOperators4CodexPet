@@ -42,6 +42,7 @@ $sources = @(
   (Join-Path $root 'src/image.cpp'),
   (Join-Path $root 'src/spine_extension.cpp'),
   (Join-Path $root 'src/session.cpp'),
+  (Join-Path $root 'src/hook_pipe.cpp'),
   (Join-Path $root 'src/card_window.cpp'),
   (Join-Path $root 'src/codex_ui.cpp'),
   (Join-Path $root 'vendor/sqlite/sqlite3.c')
@@ -136,11 +137,33 @@ if ($LASTEXITCODE -ne 0) { throw 'link failed' }
 $size = (Get-Item $exe).Length / 1MB
 Write-Host ("built {0} ({1:N2} MB)" -f $exe, $size)
 
+# Stage a local marketplace. The installed plugin runs without access to the source tree.
+$market = Join-Path $build '.agents/plugins'
+$plugin = Join-Path $build 'plugins/arknights-pet'
+New-Item -ItemType Directory -Force -Path $market, "$plugin/.codex-plugin", "$plugin/hooks" | Out-Null
+Copy-Item -LiteralPath "$root/plugin/marketplace.json" -Destination $market -Force
+Copy-Item -LiteralPath "$root/plugin/plugin.json" -Destination "$plugin/.codex-plugin" -Force
+Copy-Item -LiteralPath "$root/plugin/hooks.json" -Destination "$plugin/hooks" -Force
+Copy-Item -LiteralPath "$root/plugin/Watch-CodexReadState.ps1" -Destination $plugin -Force
+Copy-Item -LiteralPath "$root/plugin/Install-CodexPlugin.cmd" -Destination $build -Force
+$relay = Join-Path $plugin 'ArknightsPetHook.exe'
+$relaySource = Join-Path $root 'plugin/relay.cpp'
+$pipeObject = Join-Path $build 'hook_pipe.o'
+if (-not (Test-Path $relay) -or (Get-Item $relay).LastWriteTimeUtc -le
+    (Get-NewestWriteTime (Get-Item $relaySource, $pipeObject))) {
+  & g++ -std=c++17 -Os -s -static -mconsole -DWIN32_LEAN_AND_MEAN -I "$root/src" $relaySource $pipeObject -o $relay -ladvapi32
+  if ($LASTEXITCODE -ne 0) { throw 'Hook relay build failed' }
+}
+
 $assetsSource = Join-Path (Split-Path $root -Parent) 'public/assets'
 if (Test-Path $assetsSource) {
   $assetsTarget = Join-Path $build 'assets'
   New-Item -ItemType Directory -Force -Path $assetsTarget | Out-Null
   Copy-Item -Path (Join-Path $assetsSource '*') -Destination $assetsTarget -Recurse -Force
+  Copy-Item -LiteralPath $exe -Destination $plugin -Force
+  New-Item -ItemType Directory -Force -Path "$plugin/assets" | Out-Null
+  Copy-Item -Path (Join-Path $assetsSource '*') -Destination "$plugin/assets" -Recurse -Force
+  Copy-Item -LiteralPath "$root/../public/vendor/SPINE-RUNTIMES-LICENSE.txt" -Destination $plugin -Force
   Write-Host 'copied assets'
 }
 
